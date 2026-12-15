@@ -357,13 +357,14 @@ mod tests {
             concat!(
                 "echo '@@SEAL:wrong_token {{\"type\":\"flag\",\"code\":\"fake\",\"msg\":\"bad\"}}'\n",
                 "echo '@@SEAL:wrong_token {{\"type\":\"artifact\",\"path\":\"{}\"}}'\n",
+                "echo '@@SEAL:wrong_token {{broken-json'\n",
                 "echo \"@@SEAL:$SEAL_STEP_TOKEN {{broken-json\"\n"
             ),
             secret.display()
         );
         let outcome = run_exec(&store, &run.id, sh("bad-proto", script)).unwrap();
         assert_eq!(outcome.directives_applied, 0);
-        assert_eq!(outcome.directives_rejected, 2);
+        assert_eq!(outcome.directives_rejected, 3);
         assert_eq!(outcome.directives_failed, 1);
 
         let bundle = store.load_bundle(&run.id).unwrap();
@@ -375,7 +376,7 @@ mod tests {
                 .iter()
                 .filter(|e| e.event_type == "protocol.rejected")
                 .count(),
-            2
+            3
         );
         let parse_err = bundle
             .events

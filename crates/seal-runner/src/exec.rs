@@ -503,7 +503,7 @@ pub fn run_exec(
                         );
                     }
                 }
-                Ok(_) if parsed.token.is_some() && !trusted => {
+                _ if parsed.token.is_some() && !trusted => {
                     directives_rejected += 1;
                     eprintln!("[seal][protocol] directive rejected: invalid SEAL_STEP_TOKEN");
                     let _ = store.append_event(
