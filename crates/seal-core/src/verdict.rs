@@ -2,8 +2,32 @@ use crate::model::{AssertionStatus, LinkRecord, RedFlagSeverity, RunBundle, RunS
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::OnceLock;
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    !v4.is_loopback()
+        && !v4.is_unspecified()
+        && !v4.is_private()
+        && !v4.is_link_local()
+        && !v4.is_multicast()
+        && !v4.is_broadcast()
+        && !v4.is_documentation()
+        && !matches!(v4.octets(), [100, 64..=127, _, _])
+}
+
+fn is_public_ipv6(v6: Ipv6Addr) -> bool {
+    !v6.is_loopback()
+        && !v6.is_unspecified()
+        && !v6.is_unique_local()
+        && !v6.is_unicast_link_local()
+        && !v6.is_multicast()
+        && v6.to_ipv4_mapped().is_none_or(is_public_ipv4)
+}
+
+fn is_valid_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
 
 pub fn dedup_links(links: &[LinkRecord]) -> Vec<&LinkRecord> {
     let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
@@ -24,31 +48,49 @@ pub fn is_external_public_url(raw: &str) -> bool {
     else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    if hostport.is_empty() {
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    let host = if let Some(after_open) = hostport.strip_prefix('[') {
-        let Some((ipv6, _)) = after_open.split_once(']') else {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
+        return false;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_open.split_once(']') else {
             return false;
         };
-        ipv6
-    } else {
-        hostport.split(':').next().unwrap_or("")
+        if !suffix.is_empty() && !suffix.strip_prefix(':').is_some_and(is_valid_port) {
+            return false;
+        }
+        return ipv6.parse::<Ipv6Addr>().is_ok_and(is_public_ipv6);
+    }
+    let host_raw = match authority.split_once(':') {
+        Some((h, port)) => {
+            if !is_valid_port(port) {
+                return false;
+            }
+            h
+        }
+        None => authority,
     };
-    let host = host.trim_end_matches('.');
+    let host = host_raw.trim_end_matches('.');
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".localdomain")
+        || host.ends_with(".lan")
     {
         return false;
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return !ip.is_loopback() && !ip.is_unspecified();
+        return match ip {
+            IpAddr::V4(v4) => is_public_ipv4(v4),
+            IpAddr::V6(v6) => is_public_ipv6(v6),
+        };
     }
-    true
+    host.contains('.')
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -224,7 +266,7 @@ pub fn sanitize_external_text(input: &str, extra_redactions: &[String]) -> Strin
                 "[REDACTED_JWT]",
             ),
             (
-                Regex::new(r"\b(?:sk|pk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_\-]{12,}\b").unwrap(),
+                Regex::new(r"\b(?:sk|pk|ghp|gho|xoxb|xoxp)[-_][A-Za-z0-9_\-]{12,}\b").unwrap(),
                 "[REDACTED_KEY]",
             ),
             (
@@ -307,15 +349,22 @@ pub fn render_external_report(bundle: &RunBundle, extra_redactions: &[String]) -
 
     let ext_links: Vec<_> = dedup_links(&bundle.links)
         .into_iter()
-        .filter(|l| is_external_public_url(&l.url))
+        .filter_map(|l| {
+            let url = l.url.trim();
+            if is_external_public_url(url) && sanitize_external_text(url, extra_redactions) == url {
+                Some((l, url))
+            } else {
+                None
+            }
+        })
         .collect();
     if !ext_links.is_empty() {
         out.push_str("\n### References\n");
-        for l in ext_links {
+        for (l, url) in ext_links {
             out.push_str(&format!(
                 "- [{}]({})\n",
                 sanitize_external_text(&l.label, extra_redactions),
-                l.url
+                url
             ));
         }
     }

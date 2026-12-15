@@ -267,13 +267,66 @@ mod tests {
         assert!(is_external_public_url(
             "http://example.org/path?x=127.0.0.1"
         ));
+        assert!(is_external_public_url("https://1.1.1.1/status"));
+        assert!(is_external_public_url("https://[2606:4700:4700::1111]/"));
+        assert!(is_external_public_url(
+            "https://[2606:4700:4700::1111]:8443/"
+        ));
         assert!(!is_external_public_url("custom-app://session/1"));
         assert!(!is_external_public_url("file:///tmp/a"));
         assert!(!is_external_public_url("http://localhost:8080/a"));
         assert!(!is_external_public_url("http://sub.localhost/a"));
         assert!(!is_external_public_url("http://127.0.0.2:9000/a"));
         assert!(!is_external_public_url("http://[::1]:8080/a"));
+        assert!(!is_external_public_url("http://[::1%25lo0]:8080/a"));
+        assert!(!is_external_public_url("http://[fe80::1%25en0]/a"));
+        assert!(!is_external_public_url("http://[internal-box]/a"));
+        assert!(!is_external_public_url(
+            "http://[2606:4700:4700::1111]extra/a"
+        ));
         assert!(!is_external_public_url("http://0.0.0.0:3000/a"));
+        assert!(!is_external_public_url("http://10.0.0.1/a"));
+        assert!(!is_external_public_url("http://172.16.0.5/a"));
+        assert!(!is_external_public_url("http://192.168.1.10/a"));
+        assert!(!is_external_public_url(
+            "http://169.254.169.254/latest/meta-data"
+        ));
+        assert!(!is_external_public_url("http://100.64.0.1/a"));
+        assert!(!is_external_public_url("http://[::ffff:127.0.0.1]:9000/a"));
+        assert!(!is_external_public_url("http://[::ffff:192.168.1.1]/a"));
+        assert!(!is_external_public_url("http://[fc00::1]/a"));
+        assert!(!is_external_public_url("http://[fe80::1]/a"));
         assert!(!is_external_public_url("http://myhost.local/a"));
+        assert!(!is_external_public_url("http://svc.internal/a"));
+        assert!(!is_external_public_url("http://host.localdomain/a"));
+        assert!(!is_external_public_url("http://router.lan/a"));
+        assert!(!is_external_public_url("http://backend:8080/a"));
+        assert!(!is_external_public_url(
+            "https://user:ghp_secret1234567890@github.com/org/repo"
+        ));
+        assert!(!is_external_public_url("http://127.0.0.1\\@example.com/"));
+        assert!(!is_external_public_url("https://example.com/a\nb"));
+
+        bundle.links.push(LinkRecord {
+            id: 8,
+            run_id: "seal_test1234567890".into(),
+            kind: "trace".into(),
+            label: "Leaky Link".into(),
+            url: "https://example.com/run?token=ghp_secret1234567890".into(),
+            created_at: utc_now(),
+        });
+        bundle.links.push(LinkRecord {
+            id: 9,
+            run_id: "seal_test1234567890".into(),
+            kind: "trace".into(),
+            label: "Redacted Host".into(),
+            url: "https://internal-harness.example.com/run/1".into(),
+            created_at: utc_now(),
+        });
+        let ext_redacted = render_external_report(&bundle, &["internal-harness".into()]);
+        assert!(!ext_redacted.contains("ghp_secret1234567890"));
+        assert!(!ext_redacted.contains("Leaky Link"));
+        assert!(!ext_redacted.contains("internal-harness"));
+        assert!(!ext_redacted.contains("Redacted Host"));
     }
 }

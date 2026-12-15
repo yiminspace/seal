@@ -2,7 +2,7 @@ pub mod blob_store;
 
 use blob_store::{StoredBlob, guess_media_type, read_blob, remove_blob_file, write_blob};
 use chrono::{Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use seal_core::model::*;
 use seal_core::spec::spec_sha256;
 use serde::{Deserialize, Serialize};
@@ -673,8 +673,8 @@ impl SealStore {
         label: &str,
         url: &str,
     ) -> StoreResult<LinkRecord> {
-        if let Some(existing) = self
-            .conn
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if let Some(existing) = tx
             .query_row(
                 "SELECT id, run_id, kind, label, url, created_at
                  FROM links
@@ -694,15 +694,17 @@ impl SealStore {
             )
             .optional()?
         {
+            tx.commit()?;
             return Ok(existing);
         }
 
         let now = utc_now();
-        self.conn.execute(
+        tx.execute(
             "INSERT INTO links (run_id, kind, label, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![run_id, kind, label, url, now],
         )?;
-        let id = self.conn.last_insert_rowid();
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
         Ok(LinkRecord {
             id,
             run_id: run_id.to_string(),
