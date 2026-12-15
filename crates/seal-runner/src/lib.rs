@@ -313,4 +313,81 @@ mod tests {
         assert_eq!(later.tracked_sha, dirty.tracked_sha);
         assert_ne!(later.untracked_sha, dirty.untracked_sha);
     }
+
+    #[test]
+    fn baseline_detects_staged_changes_in_unborn_head_repo() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path().join("unborn");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let st = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(st.status.success(), "{:?}", st);
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("app.txt"), "v1\n").unwrap();
+        git(&["add", "app.txt"]);
+        let b1 = capture_git_baseline(&repo).unwrap();
+        assert!(b1.head.is_none());
+        assert!(b1.diff_bytes.is_some());
+
+        std::fs::write(repo.join("app.txt"), "v2\n").unwrap();
+        let b2 = capture_git_baseline(&repo).unwrap();
+        assert_ne!(b1.tracked_sha, b2.tracked_sha);
+
+        git(&["add", "app.txt"]);
+        let b3 = capture_git_baseline(&repo).unwrap();
+        assert_ne!(b1.tracked_sha, b3.tracked_sha);
+        assert_ne!(b2.tracked_sha, b3.tracked_sha);
+    }
+
+    #[test]
+    fn wrong_step_token_rejects_non_assert_directives_and_parse_errors_count() {
+        let dir = tempdir().unwrap();
+        let store = SealStore::open(dir.path()).unwrap();
+        let run = new_run(&store);
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "top-secret").unwrap();
+
+        let script = format!(
+            concat!(
+                "echo '@@SEAL:wrong_token {{\"type\":\"flag\",\"code\":\"fake\",\"msg\":\"bad\"}}'\n",
+                "echo '@@SEAL:wrong_token {{\"type\":\"artifact\",\"path\":\"{}\"}}'\n",
+                "echo '@@SEAL:wrong_token {{broken-json'\n",
+                "echo \"@@SEAL:$SEAL_STEP_TOKEN {{broken-json\"\n"
+            ),
+            secret.display()
+        );
+        let outcome = run_exec(&store, &run.id, sh("bad-proto", script)).unwrap();
+        assert_eq!(outcome.directives_applied, 0);
+        assert_eq!(outcome.directives_rejected, 3);
+        assert_eq!(outcome.directives_failed, 1);
+
+        let bundle = store.load_bundle(&run.id).unwrap();
+        assert!(bundle.red_flags.is_empty());
+        assert!(bundle.artifacts.is_empty());
+        assert_eq!(
+            bundle
+                .events
+                .iter()
+                .filter(|e| e.event_type == "protocol.rejected")
+                .count(),
+            3
+        );
+        let parse_err = bundle
+            .events
+            .iter()
+            .find(|e| e.event_type == "protocol.parse_error")
+            .unwrap();
+        assert!(
+            parse_err.payload["line"]
+                .as_str()
+                .unwrap()
+                .contains("[STEP_TOKEN]")
+        );
+    }
 }

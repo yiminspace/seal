@@ -185,12 +185,33 @@ pub fn capture_git_baseline(repo_path: &Path) -> Result<GitBaseline, String> {
 
     let dirty = !status_porcelain.trim().is_empty();
 
-    let diff_bytes = if dirty && head.is_some() {
+    let diff_bytes = if !dirty {
+        None
+    } else if head.is_some() {
         run_git(&toplevel, &["diff", "--binary", "HEAD"])
             .filter(|o| o.status.success() && !o.stdout.is_empty())
             .map(|o| o.stdout)
     } else {
-        None
+        let mut combined = Vec::new();
+        if let Some(cached) =
+            run_git(&toplevel, &["diff", "--binary", "--cached"]).filter(|o| o.status.success())
+        {
+            combined.extend_from_slice(&cached.stdout);
+        }
+        if let Some(worktree) =
+            run_git(&toplevel, &["diff", "--binary"]).filter(|o| o.status.success())
+            && !worktree.stdout.is_empty()
+        {
+            if !combined.is_empty() && !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(&worktree.stdout);
+        }
+        if combined.is_empty() {
+            None
+        } else {
+            Some(combined)
+        }
     };
 
     let untracked_files = if dirty {

@@ -991,6 +991,45 @@ impl SealStore {
         })
     }
 
+    fn abort_dangling_steps_locked(&self, run_id: &str, spec: &TestSpec) -> StoreResult<()> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, seq FROM steps WHERE run_id = ?1 AND status = 'running' ORDER BY seq ASC, id ASC",
+        )?;
+        let dangling: Vec<(String, String, i64)> = stmt
+            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        if dangling.is_empty() {
+            return Ok(());
+        }
+        let now = utc_now();
+        let allowed_by_spec = spec.allowed_red_flags.iter().any(|c| c == "exec_aborted");
+        self.conn.execute(
+            "UPDATE steps SET status = 'aborted' WHERE run_id = ?1 AND status = 'running'",
+            params![run_id],
+        )?;
+        for (step_id, name, seq) in dangling {
+            let msg = format!("step '{name}' was still running when finish was called");
+            let ev_json = serde_json::to_string(&serde_json::json!({
+                "step": name,
+                "seq": seq,
+            }))?;
+            self.conn.execute(
+                "INSERT INTO red_flags (run_id, step_id, code, severity, message, evidence_json, source, allowed_by_spec, created_at)
+                 VALUES (?1, ?2, 'exec_aborted', 'blocker', ?3, ?4, 'seal', ?5, ?6)",
+                params![
+                    run_id,
+                    step_id,
+                    msg,
+                    ev_json,
+                    if allowed_by_spec { 1i64 } else { 0i64 },
+                    now
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     fn seal_locked(
         &self,
         run_id: &str,
@@ -1027,7 +1066,11 @@ impl SealStore {
         status: RunStatus,
         summary: Option<&str>,
     ) -> StoreResult<RunRecord> {
-        self.with_open_run(run_id, |_| self.seal_locked(run_id, status, summary))?;
+        self.with_open_run(run_id, |run| {
+            let spec = self.load_spec(&run.spec_sha256)?;
+            self.abort_dangling_steps_locked(run_id, &spec)?;
+            self.seal_locked(run_id, status, summary)
+        })?;
         self.load_run(run_id)
     }
 
@@ -1039,7 +1082,9 @@ impl SealStore {
         summary: Option<&str>,
     ) -> StoreResult<(GateDecision, Option<RunRecord>)> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        self.ensure_open(run_id)?;
+        let run = self.ensure_open(run_id)?;
+        let spec = self.load_spec(&run.spec_sha256)?;
+        self.abort_dangling_steps_locked(run_id, &spec)?;
         let bundle = self.load_bundle(run_id)?;
         let decision = evaluate_finish_gate(&bundle, requested, auto);
         if !decision.allowed {
@@ -1910,7 +1955,74 @@ mod tests {
             .unwrap();
         let bundle = store.load_bundle(&run.id).unwrap();
         assert_eq!(bundle.steps[0].status, StepStatus::Aborted);
+        assert!(bundle.red_flags.iter().any(|f| f.code == "exec_aborted"));
         assert!(store.verify_run(&run.id).unwrap().digest_matches);
+    }
+
+    #[test]
+    fn dangling_running_step_blocks_pass_without_aborting_until_sealed() {
+        let tmp = tempdir().unwrap();
+        let store = SealStore::open(tmp.path()).unwrap();
+        let run = quick_run(&store, "dangling gate");
+        store
+            .record_assertion(
+                &run.id,
+                "main",
+                &json!("ok"),
+                AssertionStatus::Passed,
+                Evaluator::Agent,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let step = store
+            .start_step(
+                &run.id,
+                "still-running",
+                StepKind::Exec,
+                &["sleep".into(), "60".into()],
+                None,
+                &json!({}),
+                Some("live-tok"),
+            )
+            .unwrap();
+
+        let (refused, sealed) = store
+            .finish_with_gate(&run.id, Some(RunStatus::Passed), false, None)
+            .unwrap();
+        assert!(sealed.is_none());
+        assert_eq!(refused.resolved_status, RunStatus::NeedsReview);
+        assert!(
+            refused
+                .blocking_flags
+                .iter()
+                .any(|f| f.code == "exec_aborted")
+        );
+
+        let open_bundle = store.load_bundle(&run.id).unwrap();
+        assert_eq!(open_bundle.run.status, RunStatus::Running);
+        assert_eq!(open_bundle.steps[0].status, StepStatus::Running);
+        assert!(open_bundle.red_flags.is_empty());
+        assert!(
+            store
+                .verify_step_token(&run.id, &step.id, "live-tok")
+                .unwrap()
+        );
+
+        let (auto, sealed) = store.finish_with_gate(&run.id, None, true, None).unwrap();
+        assert_eq!(auto.resolved_status, RunStatus::NeedsReview);
+        let sealed = sealed.unwrap();
+        assert_eq!(sealed.status, RunStatus::NeedsReview);
+        let final_bundle = store.load_bundle(&run.id).unwrap();
+        assert_eq!(final_bundle.steps[0].status, StepStatus::Aborted);
+        assert!(
+            final_bundle
+                .red_flags
+                .iter()
+                .any(|f| f.code == "exec_aborted" && f.severity == RedFlagSeverity::Blocker)
+        );
+        assert!(store.verify_run(&run.id).unwrap().ok);
     }
 
     #[test]
