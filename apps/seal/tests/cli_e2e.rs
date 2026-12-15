@@ -391,3 +391,99 @@ fn cli_strict_spec_rejects_placeholders_and_invalid_repo() {
         .unwrap();
     assert!(!bad_repo.status.success());
 }
+
+#[test]
+fn cli_finish_rejects_auto_with_status_and_blocks_missing_repo() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("seal_home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    git(&["add", "app.txt"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let run = start_quick(&home, &["--repo", repo.to_str().unwrap()]);
+    let asrt = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["assert", "main", "--status", "passed", "--actual", "ok"])
+        .output()
+        .unwrap();
+    assert!(asrt.status.success());
+
+    let conflict = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["finish", "--auto", "--status", "failed"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+
+    fs::remove_dir_all(&repo).unwrap();
+    let blocked = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["finish", "--status", "passed"])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("baseline_unavailable"));
+
+    let auto = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["finish", "--auto"])
+        .output()
+        .unwrap();
+    assert_eq!(auto.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("[NEEDS_REVIEW]"));
+
+    let repo2 = tmp.path().join("repo2");
+    fs::create_dir_all(&repo2).unwrap();
+    let git2 = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo2)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    };
+    git2(&["init", "-q"]);
+    fs::write(repo2.join("app.txt"), "v1\n").unwrap();
+    git2(&["add", "app.txt"]);
+    git2(&["commit", "-q", "-m", "init"]);
+
+    let run2 = start_quick(&home, &["--repo", repo2.to_str().unwrap()]);
+    let asrt2 = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run2)
+        .args(["assert", "main", "--status", "passed", "--actual", "ok"])
+        .output()
+        .unwrap();
+    assert!(asrt2.status.success());
+    fs::remove_dir_all(&repo2).unwrap();
+
+    let skipped = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run2)
+        .args(["finish", "--auto", "--skip-baseline-check"])
+        .output()
+        .unwrap();
+    assert_eq!(skipped.status.code(), Some(0));
+    let card = String::from_utf8_lossy(&skipped.stdout);
+    assert!(card.contains("[PASSED]"));
+    assert!(card.contains("baseline_check_skipped"));
+}

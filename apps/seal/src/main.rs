@@ -298,6 +298,7 @@ struct FinishArgs {
     status: Option<String>,
     #[arg(
         long,
+        conflicts_with = "status",
         help = "Automatically resolve final status from assertions + red-flag gate"
     )]
     auto: bool,
@@ -517,7 +518,7 @@ fn check_baseline_drift(store: &SealStore, run: &RunRecord) -> Result<(), String
                 store,
                 &run.id,
                 "baseline_unavailable",
-                RedFlagSeverity::Warning,
+                RedFlagSeverity::Blocker,
                 &format!("could not re-capture baseline at finish: {err}"),
                 json!({"repo": repo}),
             );
@@ -772,7 +773,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             .map_err(|e| e.to_string())?;
             if outcome.directives_rejected > 0 {
                 eprintln!(
-                    "seal: ignored {} untrusted @@SEAL assert line(s); emit `@@SEAL:$SEAL_STEP_TOKEN {{...}}` instead",
+                    "seal: ignored {} untrusted @@SEAL directive(s); emit `@@SEAL:$SEAL_STEP_TOKEN {{...}}` with this step's token",
                     outcome.directives_rejected
                 );
             }
@@ -935,7 +936,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 .transpose()?;
             let run = store.ensure_open(&run_id).map_err(|e| e.to_string())?;
             if args.skip_baseline_check {
-                if run.repo_path.is_some() {
+                if run.baseline_tracked_sha.is_some() {
                     record_seal_flag(
                         &store,
                         &run_id,

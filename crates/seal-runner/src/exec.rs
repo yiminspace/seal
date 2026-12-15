@@ -472,6 +472,7 @@ pub fn run_exec(
         let text = String::from_utf8_lossy(&line_bytes);
         if let Some(parsed) = parse_protocol_line(&text) {
             let trusted = parsed.is_trusted(&token);
+            let sanitized_line = text.trim().replace(&token, "[STEP_TOKEN]");
             match parsed.directive {
                 Ok(ProtocolDirective::Assert { .. }) if !trusted => {
                     directives_rejected += 1;
@@ -482,7 +483,7 @@ pub fn run_exec(
                         "seal",
                         &json!({
                             "reason": "assert directives must carry this step's SEAL_STEP_TOKEN (@@SEAL:<token> {...})",
-                            "line": text.trim(),
+                            "line": sanitized_line,
                         }),
                         &Value::Object(Default::default()),
                     );
@@ -502,6 +503,21 @@ pub fn run_exec(
                         );
                     }
                 }
+                Ok(_) if parsed.token.is_some() && !trusted => {
+                    directives_rejected += 1;
+                    eprintln!("[seal][protocol] directive rejected: invalid SEAL_STEP_TOKEN");
+                    let _ = store.append_event(
+                        run_id,
+                        Some(&step.id),
+                        "protocol.rejected",
+                        "seal",
+                        &json!({
+                            "reason": "invalid SEAL_STEP_TOKEN on @@SEAL:<token> directive",
+                            "line": sanitized_line,
+                        }),
+                        &Value::Object(Default::default()),
+                    );
+                }
                 Ok(dir) => match apply_directive(&ctx, dir) {
                     Ok(()) => directives_applied += 1,
                     Err(StoreError::Sealed(..)) => directives_failed += 1,
@@ -513,18 +529,20 @@ pub fn run_exec(
                             Some(&step.id),
                             "protocol.error",
                             "seal",
-                            &json!({"line": text.trim(), "error": err.to_string()}),
+                            &json!({"line": sanitized_line, "error": err.to_string()}),
                             &Value::Object(Default::default()),
                         );
                     }
                 },
                 Err(e) => {
+                    directives_failed += 1;
+                    eprintln!("[seal][protocol] parse error: {e}");
                     let _ = store.append_event(
                         run_id,
                         Some(&step.id),
                         "protocol.parse_error",
                         "protocol",
-                        &json!({"line": text.trim(), "error": e}),
+                        &json!({"line": sanitized_line, "error": e}),
                         &Value::Object(Default::default()),
                     );
                 }
