@@ -85,7 +85,7 @@ pub fn write_blob(blobs_dir: &Path, data: &[u8], media_type: &str) -> std::io::R
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = target.with_extension("tmp");
+        let tmp = unique_tmp(&target);
         fs::write(&tmp, &payload)?;
         fs::rename(&tmp, &target)?;
     }
@@ -119,6 +119,103 @@ pub fn read_blob(blobs_dir: &Path, sha256: &str, compression: &str) -> std::io::
             format!("unsupported blob compression: {other}"),
         )),
     }
+}
+
+fn unique_tmp(target: &Path) -> PathBuf {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "blob".to_string());
+    target.with_file_name(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ))
+}
+
+fn hash_file(path: &Path) -> std::io::Result<(String, u64)> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+pub fn write_blob_from_path(
+    blobs_dir: &Path,
+    src: &Path,
+    media_type: &str,
+) -> std::io::Result<StoredBlob> {
+    let (sha256, raw_bytes) = hash_file(src)?;
+    let prefix_dir = blobs_dir.join(&sha256[..sha256.len().min(2)]);
+    fs::create_dir_all(&prefix_dir)?;
+
+    for compression in ["gzip", "none"] {
+        let existing = blob_path(blobs_dir, &sha256, compression);
+        if existing.exists() {
+            let stored_bytes = fs::metadata(&existing)
+                .map(|m| m.len())
+                .unwrap_or(raw_bytes);
+            return Ok(StoredBlob {
+                sha256,
+                raw_bytes,
+                stored_bytes,
+                compression: compression.to_string(),
+                media_type: media_type.to_string(),
+            });
+        }
+    }
+
+    let mut compression = "none";
+    let mut staged: Option<PathBuf> = None;
+    if should_compress(media_type, raw_bytes as usize) {
+        let gz_target = blob_path(blobs_dir, &sha256, "gzip");
+        let tmp = unique_tmp(&gz_target);
+        {
+            let mut input = fs::File::open(src)?;
+            let output = fs::File::create(&tmp)?;
+            let mut encoder = GzEncoder::new(output, Compression::fast());
+            std::io::copy(&mut input, &mut encoder)?;
+            encoder.finish()?.sync_all()?;
+        }
+        let compressed_len = fs::metadata(&tmp)?.len();
+        if compressed_len < raw_bytes {
+            compression = "gzip";
+            staged = Some(tmp);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+    let target = blob_path(blobs_dir, &sha256, compression);
+    let tmp = match staged {
+        Some(tmp) => tmp,
+        None => {
+            let tmp = unique_tmp(&target);
+            fs::copy(src, &tmp)?;
+            tmp
+        }
+    };
+    if target.exists() {
+        let _ = fs::remove_file(&tmp);
+    } else {
+        fs::rename(&tmp, &target)?;
+    }
+    let stored_bytes = fs::metadata(&target).map(|m| m.len()).unwrap_or(raw_bytes);
+    Ok(StoredBlob {
+        sha256,
+        raw_bytes,
+        stored_bytes,
+        compression: compression.to_string(),
+        media_type: media_type.to_string(),
+    })
 }
 
 pub fn remove_blob_file(blobs_dir: &Path, sha256: &str, compression: &str) {

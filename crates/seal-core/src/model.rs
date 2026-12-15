@@ -15,6 +15,30 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", &raw[..16])
 }
 
+pub fn new_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+pub fn validate_mode(raw: &str) -> Result<String, String> {
+    let mode = raw.trim().to_ascii_lowercase();
+    let valid = !mode.is_empty()
+        && mode.len() <= 32
+        && mode
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && mode
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if valid {
+        Ok(mode)
+    } else {
+        Err(format!(
+            "invalid mode '{raw}' (use 1-32 chars of a-z, 0-9, '.', '_' or '-', e.g. local, dev, staging, ci)"
+        ))
+    }
+}
+
 pub fn parse_json_or_text(raw: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -73,39 +97,6 @@ impl FromStr for Tier {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RunMode {
-    Local,
-    Dev,
-}
-
-impl RunMode {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            RunMode::Local => "local",
-            RunMode::Dev => "dev",
-        }
-    }
-}
-
-impl fmt::Display for RunMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for RunMode {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "local" => Ok(RunMode::Local),
-            "dev" => Ok(RunMode::Dev),
-            other => Err(format!("invalid mode '{other}' (expected local|dev)")),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     Running,
     Passed,
@@ -129,6 +120,15 @@ impl RunStatus {
 
     pub fn is_terminal(&self) -> bool {
         !matches!(self, RunStatus::Running)
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            RunStatus::Passed => 0,
+            RunStatus::Failed => 1,
+            RunStatus::NeedsReview => 2,
+            RunStatus::Incomplete | RunStatus::Aborted | RunStatus::Running => 3,
+        }
     }
 }
 
@@ -345,6 +345,18 @@ pub struct Criterion {
     pub forbidden_side_effects: Vec<String>,
     #[serde(default)]
     pub probes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_evaluator: Option<Evaluator>,
+}
+
+impl Criterion {
+    pub fn accepts_evaluator(&self, evaluator: Evaluator) -> bool {
+        match self.required_evaluator {
+            None | Some(Evaluator::Agent) => true,
+            Some(Evaluator::Auto) => evaluator == Evaluator::Auto,
+            Some(Evaluator::Judge) => matches!(evaluator, Evaluator::Auto | Evaluator::Judge),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,7 +382,7 @@ pub struct RunRecord {
     pub tier: Tier,
     pub service: String,
     pub category_id: String,
-    pub mode: RunMode,
+    pub mode: String,
     pub status: RunStatus,
     pub hot_group_id: Option<String>,
     pub previous_run_id: Option<String>,
@@ -380,6 +392,10 @@ pub struct RunRecord {
     pub git_dirty: bool,
     pub diff_blob_sha: Option<String>,
     pub untracked_blob_sha: Option<String>,
+    #[serde(default)]
+    pub baseline_tracked_sha: Option<String>,
+    #[serde(default)]
+    pub baseline_untracked_sha: Option<String>,
     pub spec_sha256: String,
     pub env_summary: Option<String>,
     pub labels: BTreeMap<String, String>,
@@ -389,6 +405,8 @@ pub struct RunRecord {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
+    #[serde(default)]
+    pub seal_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,7 +455,48 @@ pub struct AssertionRecord {
     pub evaluator: Evaluator,
     pub source: Option<String>,
     pub details: Option<Value>,
+    #[serde(default)]
+    pub step_id: Option<String>,
     pub created_at: String,
+}
+
+pub fn latest_assertions(records: &[AssertionRecord]) -> Vec<&AssertionRecord> {
+    let mut order: Vec<&str> = Vec::new();
+    let mut latest: std::collections::HashMap<&str, &AssertionRecord> =
+        std::collections::HashMap::new();
+    for record in records {
+        let key = record.criterion_id.as_str();
+        match latest.get(key) {
+            None => {
+                order.push(key);
+                latest.insert(key, record);
+            }
+            Some(existing) if record.id >= existing.id => {
+                latest.insert(key, record);
+            }
+            Some(_) => {}
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|k| latest.get(k).copied())
+        .collect()
+}
+
+pub fn assertion_attempts(records: &[AssertionRecord], criterion_id: &str) -> usize {
+    records
+        .iter()
+        .filter(|r| r.criterion_id == criterion_id)
+        .count()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineFileRecord {
+    pub path: String,
+    pub size: u64,
+    pub sha256: Option<String>,
+    pub symlink_target: Option<String>,
+    pub captured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -495,6 +554,8 @@ pub struct RunBundle {
     pub events: Vec<EventRecord>,
     pub artifacts: Vec<ArtifactRecord>,
     pub links: Vec<LinkRecord>,
+    #[serde(default)]
+    pub baseline_files: Vec<BaselineFileRecord>,
     pub storage: RunStorageStats,
 }
 
@@ -505,7 +566,7 @@ pub struct RunListItem {
     pub tier: Tier,
     pub service: String,
     pub category_id: String,
-    pub mode: RunMode,
+    pub mode: String,
     pub status: RunStatus,
     pub hot_group_id: Option<String>,
     pub git_head: Option<String>,

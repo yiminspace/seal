@@ -1,4 +1,6 @@
-use crate::model::{AssertionStatus, RedFlagRecord, RedFlagSeverity, RunBundle, RunStatus, Tier};
+use crate::model::{
+    AssertionStatus, RedFlagRecord, RedFlagSeverity, RunBundle, RunStatus, Tier, latest_assertions,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -11,7 +13,198 @@ pub struct GateDecision {
     pub missing_criteria: Vec<String>,
     pub failed_criteria: Vec<String>,
     pub skipped_criteria: Vec<String>,
+    #[serde(default)]
+    pub insufficient_evaluator: Vec<String>,
+    #[serde(default)]
+    pub no_evidence: bool,
     pub reason: Option<String>,
+}
+
+struct GateFacts {
+    blocking_flags: Vec<RedFlagRecord>,
+    warning_flags: Vec<RedFlagRecord>,
+    missing_criteria: Vec<String>,
+    failed_criteria: Vec<String>,
+    skipped_criteria: Vec<String>,
+    insufficient_evaluator: Vec<String>,
+    no_evidence: bool,
+}
+
+impl GateFacts {
+    fn collect(bundle: &RunBundle) -> Self {
+        let allowed_codes: HashSet<&str> = bundle
+            .spec
+            .allowed_red_flags
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let mut blocking_flags = Vec::new();
+        let mut warning_flags = Vec::new();
+        for flag in &bundle.red_flags {
+            let is_allowed = flag.allowed_by_spec || allowed_codes.contains(flag.code.as_str());
+            if flag.severity == RedFlagSeverity::Blocker && !is_allowed {
+                blocking_flags.push(flag.clone());
+            } else {
+                warning_flags.push(flag.clone());
+            }
+        }
+
+        let latest = latest_assertions(&bundle.assertions);
+        let passed_total = latest
+            .iter()
+            .filter(|a| a.status == AssertionStatus::Passed)
+            .count();
+
+        let mut failed_criteria: Vec<String> = latest
+            .iter()
+            .filter(|a| a.status == AssertionStatus::Failed)
+            .map(|a| a.criterion_id.clone())
+            .collect();
+        failed_criteria.dedup();
+
+        let mut missing_criteria = Vec::new();
+        let mut skipped_criteria = Vec::new();
+        let mut insufficient_evaluator = Vec::new();
+        for c in &bundle.spec.criteria {
+            match latest.iter().find(|a| a.criterion_id == c.id) {
+                None => missing_criteria.push(c.id.clone()),
+                Some(a) => match a.status {
+                    AssertionStatus::Failed => {}
+                    AssertionStatus::Skipped => skipped_criteria.push(c.id.clone()),
+                    AssertionStatus::Passed => {
+                        if !c.accepts_evaluator(a.evaluator) {
+                            insufficient_evaluator.push(c.id.clone());
+                        }
+                    }
+                },
+            }
+        }
+
+        let implicit_main_only = bundle.run.tier == Tier::Quick
+            && bundle.spec.criteria.len() == 1
+            && bundle.spec.criteria[0].id == "main"
+            && bundle.spec.criteria[0].required_evaluator.is_none();
+        if implicit_main_only && missing_criteria == ["main"] && passed_total > 0 {
+            missing_criteria.clear();
+        }
+
+        GateFacts {
+            blocking_flags,
+            warning_flags,
+            missing_criteria,
+            failed_criteria,
+            skipped_criteria,
+            insufficient_evaluator,
+            no_evidence: passed_total == 0,
+        }
+    }
+
+    fn incomplete_reason(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.no_evidence {
+            parts.push("no passed assertion recorded (zero evidence cannot pass)".to_string());
+        }
+        if !self.missing_criteria.is_empty() {
+            parts.push(format!(
+                "{} criterion/criteria without assertion: {}",
+                self.missing_criteria.len(),
+                self.missing_criteria.join(", ")
+            ));
+        }
+        if !self.skipped_criteria.is_empty() {
+            parts.push(format!(
+                "{} criterion/criteria skipped: {}",
+                self.skipped_criteria.len(),
+                self.skipped_criteria.join(", ")
+            ));
+        }
+        if !self.insufficient_evaluator.is_empty() {
+            parts.push(format!(
+                "criteria require a stronger evaluator than recorded: {}",
+                self.insufficient_evaluator.join(", ")
+            ));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("; "))
+        }
+    }
+
+    fn blocker_reason(&self) -> Option<String> {
+        if self.blocking_flags.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} unallowed blocker flag(s): {}",
+            self.blocking_flags.len(),
+            self.blocking_flags
+                .iter()
+                .map(|f| format!("{}: {}", f.code, f.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    }
+
+    fn failed_reason(&self) -> Option<String> {
+        if self.failed_criteria.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{} assertion(s) failed: {}",
+            self.failed_criteria.len(),
+            self.failed_criteria.join(", ")
+        ))
+    }
+
+    fn auto_status(&self) -> RunStatus {
+        if !self.failed_criteria.is_empty() {
+            RunStatus::Failed
+        } else if !self.blocking_flags.is_empty() {
+            RunStatus::NeedsReview
+        } else if self.incomplete_reason().is_some() {
+            RunStatus::Incomplete
+        } else {
+            RunStatus::Passed
+        }
+    }
+
+    fn combined_reason(&self) -> Option<String> {
+        let parts: Vec<String> = [
+            self.failed_reason(),
+            self.blocker_reason(),
+            self.incomplete_reason(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" | "))
+        }
+    }
+
+    fn into_decision(
+        self,
+        allowed: bool,
+        resolved: RunStatus,
+        reason: Option<String>,
+    ) -> GateDecision {
+        GateDecision {
+            allowed,
+            resolved_status: resolved,
+            blocking_flags: self.blocking_flags,
+            warning_flags: self.warning_flags,
+            missing_criteria: self.missing_criteria,
+            failed_criteria: self.failed_criteria,
+            skipped_criteria: self.skipped_criteria,
+            insufficient_evaluator: self.insufficient_evaluator,
+            no_evidence: self.no_evidence,
+            reason,
+        }
+    }
 }
 
 pub fn evaluate_finish_gate(
@@ -19,184 +212,38 @@ pub fn evaluate_finish_gate(
     requested: Option<RunStatus>,
     auto: bool,
 ) -> GateDecision {
-    let allowed_codes: HashSet<&str> = bundle
-        .spec
-        .allowed_red_flags
-        .iter()
-        .map(String::as_str)
-        .collect();
-
-    let mut blocking_flags = Vec::new();
-    let mut warning_flags = Vec::new();
-    for flag in &bundle.red_flags {
-        let is_allowed = flag.allowed_by_spec || allowed_codes.contains(flag.code.as_str());
-        if flag.severity == RedFlagSeverity::Blocker && !is_allowed {
-            blocking_flags.push(flag.clone());
-        } else if !is_allowed || flag.severity == RedFlagSeverity::Warning {
-            warning_flags.push(flag.clone());
-        }
-    }
-
-    let mut assertion_map = std::collections::HashMap::new();
-    for a in &bundle.assertions {
-        assertion_map.insert(a.criterion_id.as_str(), a.status);
-    }
-
-    let mut missing_criteria = Vec::new();
-    let mut failed_criteria = Vec::new();
-    let mut skipped_criteria = Vec::new();
-
-    for c in &bundle.spec.criteria {
-        match assertion_map.get(c.id.as_str()) {
-            None => missing_criteria.push(c.id.clone()),
-            Some(AssertionStatus::Failed) => failed_criteria.push(c.id.clone()),
-            Some(AssertionStatus::Skipped) => skipped_criteria.push(c.id.clone()),
-            Some(AssertionStatus::Passed) => {}
-        }
-    }
+    let facts = GateFacts::collect(bundle);
 
     if auto {
-        let resolved = if !failed_criteria.is_empty() {
-            RunStatus::Failed
-        } else if !blocking_flags.is_empty() {
-            RunStatus::NeedsReview
-        } else if (bundle.run.tier == Tier::Strict && !missing_criteria.is_empty())
-            || !skipped_criteria.is_empty()
-        {
-            RunStatus::Incomplete
+        let resolved = facts.auto_status();
+        let reason = if resolved == RunStatus::Passed {
+            None
         } else {
-            RunStatus::Passed
+            facts.combined_reason()
         };
-
-        let reason = match resolved {
-            RunStatus::NeedsReview => Some(format!(
-                "blocked by {} unallowed blocker flag(s): {}",
-                blocking_flags.len(),
-                blocking_flags
-                    .iter()
-                    .map(|f| f.code.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )),
-            RunStatus::Failed => Some(format!(
-                "{} assertion(s) failed: {}",
-                failed_criteria.len(),
-                failed_criteria.join(", ")
-            )),
-            RunStatus::Incomplete if !missing_criteria.is_empty() => Some(format!(
-                "strict tier has {} missing assertion(s): {}",
-                missing_criteria.len(),
-                missing_criteria.join(", ")
-            )),
-            RunStatus::Incomplete => Some(format!(
-                "{} criterion/criteria skipped: {}",
-                skipped_criteria.len(),
-                skipped_criteria.join(", ")
-            )),
-            _ => None,
-        };
-
-        return GateDecision {
-            allowed: true,
-            resolved_status: resolved,
-            blocking_flags,
-            warning_flags,
-            missing_criteria,
-            failed_criteria,
-            skipped_criteria,
-            reason,
-        };
+        return facts.into_decision(true, resolved, reason);
     }
 
     let target = requested.unwrap_or(RunStatus::Passed);
     if target == RunStatus::Running {
-        return GateDecision {
-            allowed: false,
-            resolved_status: RunStatus::Running,
-            blocking_flags,
-            warning_flags,
-            missing_criteria,
-            failed_criteria,
-            skipped_criteria,
-            reason: Some("finish status cannot be 'running'".into()),
-        };
+        return facts.into_decision(
+            false,
+            RunStatus::Running,
+            Some("finish status cannot be 'running'".into()),
+        );
     }
 
     if target == RunStatus::Passed {
-        if !blocking_flags.is_empty() {
-            let codes = blocking_flags
-                .iter()
-                .map(|f| format!("{}: {}", f.code, f.message))
-                .collect::<Vec<_>>()
-                .join("; ");
-            return GateDecision {
-                allowed: false,
-                resolved_status: RunStatus::NeedsReview,
-                blocking_flags,
-                warning_flags,
-                missing_criteria,
-                failed_criteria,
-                skipped_criteria,
-                reason: Some(format!(
-                    "unallowed blocker red flag(s) prevent marking 'passed' (use --status needs_review/failed, or declare allowed_red_flags upfront). details: {codes}"
-                )),
-            };
-        }
-        if !failed_criteria.is_empty() {
-            return GateDecision {
-                allowed: false,
-                resolved_status: RunStatus::Failed,
-                blocking_flags,
-                warning_flags,
-                missing_criteria,
-                failed_criteria: failed_criteria.clone(),
-                skipped_criteria,
-                reason: Some(format!(
-                    "failed assertion(s) prevent marking 'passed': {}",
-                    failed_criteria.join(", ")
-                )),
-            };
-        }
-        if bundle.run.tier == Tier::Strict && !missing_criteria.is_empty() {
-            return GateDecision {
-                allowed: false,
-                resolved_status: RunStatus::Incomplete,
-                blocking_flags,
-                warning_flags,
-                missing_criteria: missing_criteria.clone(),
-                failed_criteria,
-                skipped_criteria,
-                reason: Some(format!(
-                    "strict tier has unverified criteria ({}); record assertions or finish with --status incomplete",
-                    missing_criteria.join(", ")
-                )),
-            };
-        }
-        if !skipped_criteria.is_empty() {
-            return GateDecision {
-                allowed: false,
-                resolved_status: RunStatus::Incomplete,
-                blocking_flags,
-                warning_flags,
-                missing_criteria,
-                failed_criteria,
-                skipped_criteria: skipped_criteria.clone(),
-                reason: Some(format!(
-                    "skipped criteria ({}) cannot be marked 'passed'; use --status incomplete",
-                    skipped_criteria.join(", ")
-                )),
-            };
+        let resolved = facts.auto_status();
+        if resolved != RunStatus::Passed {
+            let reason = format!(
+                "cannot mark 'passed' (gate resolves to '{}'): {}. Record the missing evidence, finish with --auto, or declare allowed_red_flags upfront.",
+                resolved,
+                facts.combined_reason().unwrap_or_default()
+            );
+            return facts.into_decision(false, resolved, Some(reason));
         }
     }
 
-    GateDecision {
-        allowed: true,
-        resolved_status: target,
-        blocking_flags,
-        warning_flags,
-        missing_criteria,
-        failed_criteria,
-        skipped_criteria,
-        reason: None,
-    }
+    facts.into_decision(true, target, None)
 }

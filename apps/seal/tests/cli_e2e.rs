@@ -109,7 +109,7 @@ fn cli_quick_run_red_flag_gate_external_report_and_html_export() {
         ])
         .output()
         .unwrap();
-    assert!(finished.status.success());
+    assert_eq!(finished.status.code(), Some(2));
     let verdict = String::from_utf8(finished.stdout).unwrap();
     assert!(verdict.contains("[NEEDS_REVIEW]"));
     assert!(verdict.contains("http_5xx"));
@@ -156,6 +156,186 @@ fn cli_quick_run_red_flag_gate_external_report_and_html_export() {
     assert_eq!(items.as_array().unwrap().len(), 1);
     assert!(items[0]["stored_bytes"].as_u64().unwrap() > 0);
     assert_eq!(items[0]["blocker_flags"].as_u64().unwrap(), 1);
+
+    let late = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run_id)
+        .args(["assert", "main", "--status", "passed", "--actual", "late"])
+        .output()
+        .unwrap();
+    assert_eq!(late.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&late.stderr).contains("sealed"));
+
+    let verify = seal_cmd(&home).args(["verify", &run_id]).output().unwrap();
+    assert_eq!(verify.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&verify.stdout).starts_with("OK "));
+}
+
+fn start_quick(home: &std::path::Path, extra: &[&str]) -> String {
+    let mut args = vec![
+        "start",
+        "gate check",
+        "--service",
+        "orders-api",
+        "--id-only",
+    ];
+    args.extend_from_slice(extra);
+    let out = seal_cmd(home).args(&args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "start failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn cli_zero_evidence_exec_failure_and_exit_codes() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("seal_home");
+
+    let empty = start_quick(&home, &["--mode", "staging"]);
+    let manual = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &empty)
+        .args(["finish", "--status", "passed"])
+        .output()
+        .unwrap();
+    assert_eq!(manual.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&manual.stderr).contains("zero evidence"));
+    let auto = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &empty)
+        .args(["finish", "--auto"])
+        .output()
+        .unwrap();
+    assert_eq!(auto.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&auto.stdout).contains("[INCOMPLETE]"));
+
+    let failing = start_quick(&home, &[]);
+    let exec = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &failing)
+        .args([
+            "exec", "--quiet", "--name", "probe", "--", "sh", "-c", "exit 7",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exec.status.code(), Some(7));
+    let asrt = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &failing)
+        .args([
+            "assert",
+            "main",
+            "--status",
+            "passed",
+            "--actual",
+            "looked fine",
+            "--evaluator",
+            "auto",
+        ])
+        .output()
+        .unwrap();
+    assert!(asrt.status.success());
+    assert!(String::from_utf8_lossy(&asrt.stderr).contains("recording as 'agent'"));
+    let rec: serde_json::Value = serde_json::from_slice(&asrt.stdout).unwrap();
+    assert_eq!(rec["evaluator"], "agent");
+    let fin = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &failing)
+        .args(["finish", "--auto"])
+        .output()
+        .unwrap();
+    assert_eq!(fin.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&fin.stdout).contains("exec_failed"));
+
+    let probe = start_quick(&home, &[]);
+    let script = concat!(
+        "echo \"@@SEAL:$SEAL_STEP_TOKEN {\\\"type\\\":\\\"assert\\\",\\\"criterion\\\":\\\"main\\\",\\\"status\\\":\\\"passed\\\",\\\"actual\\\":\\\"200\\\"}\"\n",
+        "seal assert extra --status passed --actual nested --evaluator auto\n"
+    );
+    let exec_ok = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &probe)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                std::path::Path::new(env!("CARGO_BIN_EXE_seal"))
+                    .parent()
+                    .unwrap()
+                    .display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .args(["exec", "--quiet", "--", "sh", "-c", script])
+        .output()
+        .unwrap();
+    assert!(
+        exec_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&exec_ok.stderr)
+    );
+    let fin_ok = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &probe)
+        .args(["finish", "--auto", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(fin_ok.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&fin_ok.stdout).unwrap();
+    let assertions = doc["bundle"]["assertions"].as_array().unwrap();
+    assert_eq!(assertions.len(), 2);
+    assert!(assertions.iter().all(|a| a["evaluator"] == "auto"));
+    assert!(assertions.iter().all(|a| a["step_id"].is_string()));
+}
+
+#[test]
+fn cli_baseline_drift_blocks_pass() {
+    let tmp = tempdir().unwrap();
+    let home = tmp.path().join("seal_home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(st.status.success());
+    };
+    git(&["init", "-q"]);
+    fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    git(&["add", "app.txt"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    let run = start_quick(&home, &["--repo", repo.to_str().unwrap()]);
+    let asrt = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["assert", "main", "--status", "passed", "--actual", "ok"])
+        .output()
+        .unwrap();
+    assert!(asrt.status.success());
+    fs::write(repo.join("app.txt"), "v2\n").unwrap();
+
+    let blocked = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["finish", "--status", "passed"])
+        .output()
+        .unwrap();
+    assert_eq!(blocked.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("baseline_drift"));
+
+    let auto = seal_cmd(&home)
+        .env("SEAL_RUN_ID", &run)
+        .args(["finish", "--auto"])
+        .output()
+        .unwrap();
+    assert_eq!(auto.status.code(), Some(2));
+    let card = String::from_utf8_lossy(&auto.stdout);
+    assert_eq!(
+        card.matches("[BLOCKER] `baseline_drift`").count(),
+        1,
+        "{card}"
+    );
 }
 
 #[test]
