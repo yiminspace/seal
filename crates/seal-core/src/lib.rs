@@ -10,7 +10,9 @@ mod tests {
     use super::model::*;
     use super::protocol::{ProtocolDirective, parse_protocol_line};
     use super::spec::{build_quick_spec, spec_template, validate_spec_value};
-    use super::verdict::{render_external_report, render_verdict_markdown};
+    use super::verdict::{
+        dedup_links, is_external_public_url, render_external_report, render_verdict_markdown,
+    };
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -200,5 +202,78 @@ mod tests {
     fn plain_text_actual_wraps_as_json_string() {
         assert_eq!(parse_json_or_text("order created"), json!("order created"));
         assert_eq!(parse_json_or_text(r#"{"ok":true}"#), json!({"ok": true}));
+    }
+
+    #[test]
+    fn links_deduplicate_and_external_report_filters_non_http_and_local_urls() {
+        let mut bundle = sample_bundle(Tier::Quick);
+        bundle.run.status = RunStatus::Passed;
+        bundle.links.push(LinkRecord {
+            id: 3,
+            run_id: "seal_test1234567890".into(),
+            kind: "pr".into(),
+            label: "PR #42".into(),
+            url: "https://github.com/example/orders-api/pull/42".into(),
+            created_at: utc_now(),
+        });
+        bundle.links.push(LinkRecord {
+            id: 4,
+            run_id: "seal_test1234567890".into(),
+            kind: "viewer".into(),
+            label: "Custom Viewer".into(),
+            url: "custom-viewer://session/abc123?env=dev".into(),
+            created_at: utc_now(),
+        });
+        bundle.links.push(LinkRecord {
+            id: 5,
+            run_id: "seal_test1234567890".into(),
+            kind: "viewer".into(),
+            label: "Custom Viewer".into(),
+            url: "custom-viewer://session/abc123?env=dev".into(),
+            created_at: utc_now(),
+        });
+        bundle.links.push(LinkRecord {
+            id: 6,
+            run_id: "seal_test1234567890".into(),
+            kind: "file".into(),
+            label: "Local File".into(),
+            url: "file:///tmp/report.html".into(),
+            created_at: utc_now(),
+        });
+        bundle.links.push(LinkRecord {
+            id: 7,
+            run_id: "seal_test1234567890".into(),
+            kind: "trace".into(),
+            label: "Localhost Dev".into(),
+            url: "http://devbox.local:8080/run/1".into(),
+            created_at: utc_now(),
+        });
+
+        assert_eq!(dedup_links(&bundle.links).len(), 5);
+
+        let card = render_verdict_markdown(&bundle);
+        assert_eq!(card.matches("PR #42").count(), 1);
+        assert_eq!(card.matches("Custom Viewer").count(), 1);
+
+        let ext = render_external_report(&bundle, &[]);
+        assert_eq!(ext.matches("PR #42").count(), 1);
+        assert!(!ext.contains("Custom Viewer"));
+        assert!(!ext.contains("custom-viewer://"));
+        assert!(!ext.contains("file:///tmp/report.html"));
+        assert!(!ext.contains("devbox.local"));
+        assert!(!ext.contains("127.0.0.1"));
+
+        assert!(is_external_public_url("https://github.com/org/repo/pull/1"));
+        assert!(is_external_public_url(
+            "http://example.org/path?x=127.0.0.1"
+        ));
+        assert!(!is_external_public_url("custom-app://session/1"));
+        assert!(!is_external_public_url("file:///tmp/a"));
+        assert!(!is_external_public_url("http://localhost:8080/a"));
+        assert!(!is_external_public_url("http://sub.localhost/a"));
+        assert!(!is_external_public_url("http://127.0.0.2:9000/a"));
+        assert!(!is_external_public_url("http://[::1]:8080/a"));
+        assert!(!is_external_public_url("http://0.0.0.0:3000/a"));
+        assert!(!is_external_public_url("http://myhost.local/a"));
     }
 }

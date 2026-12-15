@@ -673,6 +673,30 @@ impl SealStore {
         label: &str,
         url: &str,
     ) -> StoreResult<LinkRecord> {
+        if let Some(existing) = self
+            .conn
+            .query_row(
+                "SELECT id, run_id, kind, label, url, created_at
+                 FROM links
+                 WHERE run_id = ?1 AND kind = ?2 AND label = ?3 AND url = ?4
+                 ORDER BY id ASC LIMIT 1",
+                params![run_id, kind, label, url],
+                |r| {
+                    Ok(LinkRecord {
+                        id: r.get(0)?,
+                        run_id: r.get(1)?,
+                        kind: r.get(2)?,
+                        label: r.get(3)?,
+                        url: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            return Ok(existing);
+        }
+
         let now = utc_now();
         self.conn.execute(
             "INSERT INTO links (run_id, kind, label, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1177,5 +1201,60 @@ mod tests {
         let pruned2 = store.prune(-1.0, true, 0, false).unwrap();
         assert_eq!(pruned2.deleted_runs, 1);
         assert_eq!(pruned2.deleted_blobs, 1);
+    }
+
+    #[test]
+    fn add_link_deduplicates_identical_tuples() {
+        let tmp = tempdir().unwrap();
+        let store = SealStore::open(tmp.path().join("seal")).unwrap();
+        let spec = build_quick_spec(
+            "link dedup test",
+            "orders-api",
+            Some("check-links"),
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let run = store
+            .create_run(CreateRunInput {
+                title: "Link dedup test".into(),
+                tier: Tier::Quick,
+                mode: RunMode::Local,
+                spec,
+                hot_group_id: None,
+                previous_run_id: None,
+                repo_path: None,
+                git_branch: None,
+                git_head: None,
+                git_dirty: false,
+                diff_bytes: None,
+                untracked_bytes: None,
+                env_summary: None,
+                labels: BTreeMap::new(),
+                metadata: json!({}),
+            })
+            .unwrap();
+
+        let first = store
+            .add_link(&run.id, "trace", "Session", "custom-viewer://s/1")
+            .unwrap();
+        let second = store
+            .add_link(&run.id, "trace", "Session", "custom-viewer://s/1")
+            .unwrap();
+        let distinct = store
+            .add_link(
+                &run.id,
+                "pr",
+                "PR #1",
+                "https://github.com/example/r/pull/1",
+            )
+            .unwrap();
+
+        assert_eq!(first.id, second.id);
+        assert_ne!(first.id, distinct.id);
+
+        let bundle = store.load_bundle(&run.id).unwrap();
+        assert_eq!(bundle.links.len(), 2);
     }
 }

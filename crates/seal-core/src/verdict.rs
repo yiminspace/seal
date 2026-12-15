@@ -1,7 +1,55 @@
-use crate::model::{AssertionStatus, RedFlagSeverity, RunBundle, RunStatus};
+use crate::model::{AssertionStatus, LinkRecord, RedFlagSeverity, RunBundle, RunStatus};
 use regex::Regex;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::OnceLock;
+
+pub fn dedup_links(links: &[LinkRecord]) -> Vec<&LinkRecord> {
+    let mut seen: HashSet<(&str, &str, &str)> = HashSet::new();
+    let mut unique = Vec::with_capacity(links.len());
+    for link in links {
+        if seen.insert((&link.kind, &link.label, &link.url)) {
+            unique.push(link);
+        }
+    }
+    unique
+}
+
+pub fn is_external_public_url(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or(authority);
+    if hostport.is_empty() {
+        return false;
+    }
+    let host = if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((ipv6, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        ipv6
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.');
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+    {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return !ip.is_loopback() && !ip.is_unspecified();
+    }
+    true
+}
 
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -144,10 +192,10 @@ pub fn render_verdict_markdown(bundle: &RunBundle) -> String {
         }
     }
 
-    if !bundle.links.is_empty() {
+    let unique_links = dedup_links(&bundle.links);
+    if !unique_links.is_empty() {
         out.push_str("\n- **Links**: ");
-        let joined: Vec<String> = bundle
-            .links
+        let joined: Vec<String> = unique_links
             .iter()
             .map(|l| format!("[{}]({})", l.label, l.url))
             .collect();
@@ -257,13 +305,9 @@ pub fn render_external_report(bundle: &RunBundle, extra_redactions: &[String]) -
         }
     }
 
-    let ext_links: Vec<_> = bundle
-        .links
-        .iter()
-        .filter(|l| {
-            let url = l.url.to_ascii_lowercase();
-            !url.contains("127.0.0.1") && !url.contains("localhost") && !url.contains("[::1]")
-        })
+    let ext_links: Vec<_> = dedup_links(&bundle.links)
+        .into_iter()
+        .filter(|l| is_external_public_url(&l.url))
         .collect();
     if !ext_links.is_empty() {
         out.push_str("\n### References\n");

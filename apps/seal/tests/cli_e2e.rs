@@ -49,6 +49,9 @@ fn cli_quick_run_red_flag_gate_external_report_and_html_export() {
             "echo '@@SEAL {{\"type\":\"env\",\"summary\":\"local@abc1234 · pg OK\"}}'\n",
             "echo '@@SEAL {{\"type\":\"progress\",\"msg\":\"[+2s] request sent\"}}'\n",
             "echo '@@SEAL {{\"type\":\"link\",\"kind\":\"trace\",\"label\":\"Local Trace\",\"url\":\"http://127.0.0.1:9000/traces/1\"}}'\n",
+            "echo '@@SEAL {{\"type\":\"link\",\"kind\":\"viewer\",\"label\":\"Session Viewer\",\"url\":\"custom-viewer://session/42\"}}'\n",
+            "echo '@@SEAL {{\"type\":\"link\",\"kind\":\"viewer\",\"label\":\"Session Viewer\",\"url\":\"custom-viewer://session/42\"}}'\n",
+            "echo '@@SEAL {{\"type\":\"link\",\"kind\":\"pr\",\"label\":\"PR #42\",\"url\":\"https://github.com/example/orders-api/pull/42\"}}'\n",
             "echo '@@SEAL {{\"type\":\"link\",\"kind\":\"pr\",\"label\":\"PR #42\",\"url\":\"https://github.com/example/orders-api/pull/42\"}}'\n",
             "echo '@@SEAL {{\"type\":\"artifact\",\"path\":\"{}\",\"kind\":\"snapshot\"}}'\n",
             "echo '@@SEAL {{\"type\":\"flag\",\"code\":\"http_5xx\",\"severity\":\"blocker\",\"msg\":\"retry hit upstream 502\"}}'\n"
@@ -111,6 +114,8 @@ fn cli_quick_run_red_flag_gate_external_report_and_html_export() {
     assert!(verdict.contains("[NEEDS_REVIEW]"));
     assert!(verdict.contains("http_5xx"));
     assert!(verdict.contains("local@abc1234"));
+    assert_eq!(verdict.matches("Session Viewer").count(), 1);
+    assert_eq!(verdict.matches("PR #42").count(), 1);
 
     let ext = seal_cmd(&home)
         .args([
@@ -127,7 +132,9 @@ fn cli_quick_run_red_flag_gate_external_report_and_html_export() {
     assert!(!ext_txt.contains("internal-harness"));
     assert!(!ext_txt.contains("secret_token_1234567890"));
     assert!(!ext_txt.contains("127.0.0.1"));
-    assert!(ext_txt.contains("PR #42"));
+    assert!(!ext_txt.contains("custom-viewer://"));
+    assert!(!ext_txt.contains("Session Viewer"));
+    assert_eq!(ext_txt.matches("PR #42").count(), 1);
 
     let html_file = tmp.path().join("out.html");
     let exp = seal_cmd(&home)
@@ -138,6 +145,7 @@ fn cli_quick_run_red_flag_gate_external_report_and_html_export() {
     let html = fs::read_to_string(&html_file).unwrap();
     assert!(html.contains("http_5xx"));
     assert!(html.contains("final-state.json"));
+    assert_eq!(html.matches("[viewer] Session Viewer").count(), 1);
 
     let list_out = seal_cmd(&home)
         .args(["list", "--service", "orders-api", "--json"])

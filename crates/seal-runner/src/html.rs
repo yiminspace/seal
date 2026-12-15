@@ -165,9 +165,10 @@ pre {{ margin: 0; padding: 12px; background: var(--code); overflow-x: auto; font
         ));
     }
 
-    if !bundle.links.is_empty() {
+    let unique_links = seal_core::verdict::dedup_links(&bundle.links);
+    if !unique_links.is_empty() {
         html.push_str("  <div class=\"links\">\n");
-        for l in &bundle.links {
+        for l in &unique_links {
             html.push_str(&format!(
                 "    <a href=\"{}\" target=\"_blank\" rel=\"noopener\">[{}] {}</a>\n",
                 esc(&l.url),
