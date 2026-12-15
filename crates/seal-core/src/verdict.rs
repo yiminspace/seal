@@ -1,4 +1,8 @@
-use crate::model::{AssertionStatus, LinkRecord, RedFlagSeverity, RunBundle, RunStatus};
+use crate::digest::short_digest;
+use crate::model::{
+    AssertionStatus, LinkRecord, RedFlagSeverity, RunBundle, RunStatus, assertion_attempts,
+    latest_assertions,
+};
 use regex::Regex;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -217,17 +221,24 @@ pub fn render_verdict_markdown(bundle: &RunBundle) -> String {
 
     if !bundle.assertions.is_empty() {
         out.push_str("\n| Criterion | Status | Evaluator | Observed |\n|---|---|---|---|\n");
-        for a in &bundle.assertions {
+        for a in latest_assertions(&bundle.assertions) {
             let st = match a.status {
                 AssertionStatus::Passed => "passed",
                 AssertionStatus::Failed => "**FAILED**",
                 AssertionStatus::Skipped => "skipped",
             };
+            let attempts = assertion_attempts(&bundle.assertions, &a.criterion_id);
+            let history = if attempts > 1 {
+                format!(" ({attempts} records)")
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "| `{}` {} | {} | `{}` | {} |\n",
+                "| `{}` {} | {}{} | `{}` | {} |\n",
                 a.criterion_id,
                 a.name.replace('|', "\\|"),
                 st,
+                history,
                 a.evaluator,
                 compact_value(&a.actual, 90).replace('|', "\\|")
             ));
@@ -249,15 +260,37 @@ pub fn render_verdict_markdown(bundle: &RunBundle) -> String {
         "- **Black-Box**: `seal show {}` · `seal export {} --html /tmp/{}.html`\n",
         run.id, run.id, run.id
     ));
+    match &run.seal_digest {
+        Some(digest) => out.push_str(&format!(
+            "- **Seal**: `{}` · `seal verify {}`\n",
+            short_digest(digest),
+            run.id
+        )),
+        None if run.status == RunStatus::Running => {
+            out.push_str("- **Seal**: open (not finished yet)\n");
+        }
+        None => out.push_str("- **Seal**: legacy run without digest\n"),
+    }
     out
 }
 
 pub fn sanitize_external_text(input: &str, extra_redactions: &[String]) -> String {
     static BASE_RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
     let base_rules = BASE_RULES.get_or_init(|| {
         vec![
             (
-                Regex::new(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._\-]{12,}").unwrap(),
+                Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
+                    .unwrap(),
+                "[REDACTED_PRIVATE_KEY]",
+            ),
+            (
+                Regex::new(r"(?i)\bauthorization\s*[:=]\s*(?:bearer\s+|basic\s+|token\s+)?[A-Za-z0-9._~+/=\-]{6,}")
+                    .unwrap(),
+                "authorization: [REDACTED]",
+            ),
+            (
+                Regex::new(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._~+/=\-]{12,}").unwrap(),
                 "[REDACTED_TOKEN]",
             ),
             (
@@ -266,19 +299,54 @@ pub fn sanitize_external_text(input: &str, extra_redactions: &[String]) -> Strin
                 "[REDACTED_JWT]",
             ),
             (
-                Regex::new(r"\b(?:sk|pk|ghp|gho|xoxb|xoxp)[-_][A-Za-z0-9_\-]{12,}\b").unwrap(),
+                Regex::new(r"\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xoxa|xoxb|xoxp|xoxs|glpat)[-_][A-Za-z0-9_\-]{12,}\b")
+                    .unwrap(),
                 "[REDACTED_KEY]",
             ),
             (
-                Regex::new(r"/(?:Users|home|private/tmp|tmp)/[^\s`'\x22),;]+").unwrap(),
-                "[local-path]",
+                Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").unwrap(),
+                "[REDACTED_KEY]",
+            ),
+            (
+                Regex::new(r#"(?i)\b((?:[a-z0-9]+[_-])*(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token|cookie|session[_-]?id|signature|credential)s?)(\s*["']?\s*[:=]\s*["']?)([^\s"',;&]{3,})"#)
+                    .unwrap(),
+                "$1$2[REDACTED]",
             ),
         ]
     });
+    static PATH_RULES: OnceLock<Vec<Regex>> = OnceLock::new();
+    let path_rules = PATH_RULES.get_or_init(|| {
+        vec![
+            Regex::new(r"/(?:Users|home|root|private|tmp|var/folders|var/tmp|opt|srv|mnt|Volumes)/[^\s`'\x22),;\]>]+")
+                .unwrap(),
+            Regex::new(r"(?i)\b[A-Z]:\\(?:Users|Windows|ProgramData|Temp)\\[^\s`'\x22),;\]>]+").unwrap(),
+            Regex::new(r"~/[^\s`'\x22),;\]>]+").unwrap(),
+        ]
+    });
+    let url_re = URL_RE
+        .get_or_init(|| Regex::new(r#"\b[a-zA-Z][a-zA-Z0-9+.\-]*://[^\s<>()\[\]'"`]+"#).unwrap());
 
-    let mut out = input.to_string();
+    let mut out = input.replace('\u{1}', "");
     for (re, replacement) in base_rules {
         out = re.replace_all(&out, *replacement).into_owned();
+    }
+    let mut kept_urls: Vec<String> = Vec::new();
+    out = url_re
+        .replace_all(&out, |caps: &regex::Captures<'_>| {
+            let url = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+            if is_external_public_url(url) {
+                kept_urls.push(url.to_string());
+                format!("\u{1}{}\u{1}", kept_urls.len() - 1)
+            } else {
+                "[internal-url]".to_string()
+            }
+        })
+        .into_owned();
+    for re in path_rules {
+        out = re.replace_all(&out, "[local-path]").into_owned();
+    }
+    for (idx, url) in kept_urls.iter().enumerate() {
+        out = out.replace(&format!("\u{1}{idx}\u{1}"), url);
     }
     for term in extra_redactions {
         let trimmed = term.trim();
@@ -303,11 +371,15 @@ pub fn render_external_report(bundle: &RunBundle, extra_redactions: &[String]) -
     out.push_str(&format!("- **Status**: `{}`\n", run.status));
     out.push_str(&format!(
         "- **Service / Mode**: `{}` (`{}`)\n",
-        run.service, run.mode
+        sanitize_external_text(&run.service, extra_redactions),
+        sanitize_external_text(&run.mode, extra_redactions)
     ));
     if let Some(head) = &run.git_head {
         let short = &head[..head.len().min(9)];
         out.push_str(&format!("- **Commit**: `{short}`\n"));
+    }
+    if let Some(digest) = &run.seal_digest {
+        out.push_str(&format!("- **Seal digest**: `{digest}`\n"));
     }
 
     if let Some(summary) = &run.summary
@@ -337,7 +409,7 @@ pub fn render_external_report(bundle: &RunBundle, extra_redactions: &[String]) -
 
     if !bundle.assertions.is_empty() {
         out.push_str("\n### Verification Results\n");
-        for a in &bundle.assertions {
+        for a in latest_assertions(&bundle.assertions) {
             out.push_str(&format!(
                 "- **{}**: `{}` — {}\n",
                 sanitize_external_text(&a.name, extra_redactions),

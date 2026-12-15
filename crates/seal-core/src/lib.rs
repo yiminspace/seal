@@ -1,3 +1,4 @@
+pub mod digest;
 pub mod gate;
 pub mod model;
 pub mod protocol;
@@ -6,12 +7,14 @@ pub mod verdict;
 
 #[cfg(test)]
 mod tests {
+    use super::digest::{canonical_json, compute_seal_digest};
     use super::gate::evaluate_finish_gate;
     use super::model::*;
     use super::protocol::{ProtocolDirective, parse_protocol_line};
     use super::spec::{build_quick_spec, spec_template, validate_spec_value};
     use super::verdict::{
         dedup_links, is_external_public_url, render_external_report, render_verdict_markdown,
+        sanitize_external_text,
     };
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -33,7 +36,7 @@ mod tests {
                 tier,
                 service: "orders-api".into(),
                 category_id: "checkout-retry".into(),
-                mode: RunMode::Local,
+                mode: "local".into(),
                 status: RunStatus::Running,
                 hot_group_id: None,
                 previous_run_id: None,
@@ -43,6 +46,8 @@ mod tests {
                 git_dirty: true,
                 diff_blob_sha: None,
                 untracked_blob_sha: None,
+                baseline_tracked_sha: None,
+                baseline_untracked_sha: None,
                 spec_sha256: "abc".into(),
                 env_summary: Some("local@abcdef1 · postgres OK".into()),
                 labels: BTreeMap::new(),
@@ -52,6 +57,7 @@ mod tests {
                 created_at: utc_now(),
                 updated_at: utc_now(),
                 finished_at: None,
+                seal_digest: None,
             },
             spec,
             steps: vec![],
@@ -67,10 +73,12 @@ mod tests {
                 evaluator: Evaluator::Agent,
                 source: Some("probe".into()),
                 details: None,
+                step_id: None,
                 created_at: utc_now(),
             }],
             events: vec![],
             artifacts: vec![],
+            baseline_files: vec![],
             links: vec![
                 LinkRecord {
                     id: 1,
@@ -165,8 +173,10 @@ mod tests {
         assert!(parse_protocol_line("plain log line").is_none());
         let parsed =
             parse_protocol_line(r#"@@SEAL {"type":"flag","code":"http_5xx","msg":"saw 502"}"#)
-                .unwrap()
                 .unwrap();
+        assert!(parsed.token.is_none());
+        assert!(!parsed.is_trusted("abc"));
+        let parsed = parsed.directive.unwrap();
         match parsed {
             ProtocolDirective::Flag {
                 code,
@@ -180,6 +190,165 @@ mod tests {
             }
             other => panic!("unexpected directive: {other:?}"),
         }
+    }
+
+    #[test]
+    fn protocol_token_prefix_marks_trusted_lines() {
+        let line = r#"  @@SEAL:tok123 {"type":"assert","criterion":"main","status":"passed","actual":"ok"}"#;
+        let parsed = parse_protocol_line(line).unwrap();
+        assert_eq!(parsed.token.as_deref(), Some("tok123"));
+        assert!(parsed.is_trusted("tok123"));
+        assert!(!parsed.is_trusted("tok124"));
+        assert!(!parsed.is_trusted(""));
+        match parsed.directive.unwrap() {
+            ProtocolDirective::Assert { evaluator, .. } => assert_eq!(evaluator, Evaluator::Auto),
+            other => panic!("unexpected directive: {other:?}"),
+        }
+        assert!(parse_protocol_line("@@SEAL:tokenonly").is_none());
+    }
+
+    fn assertion(
+        id: i64,
+        criterion: &str,
+        status: AssertionStatus,
+        evaluator: Evaluator,
+    ) -> AssertionRecord {
+        AssertionRecord {
+            id,
+            run_id: "seal_test1234567890".into(),
+            criterion_id: criterion.into(),
+            name: criterion.into(),
+            expected: json!(null),
+            actual: json!("observed"),
+            status,
+            evaluator,
+            source: None,
+            details: None,
+            step_id: None,
+            created_at: utc_now(),
+        }
+    }
+
+    #[test]
+    fn quick_tier_without_any_evidence_cannot_pass() {
+        let mut bundle = sample_bundle(Tier::Quick);
+        bundle.assertions.clear();
+        let auto = evaluate_finish_gate(&bundle, None, true);
+        assert_eq!(auto.resolved_status, RunStatus::Incomplete);
+        assert!(auto.no_evidence);
+        let manual = evaluate_finish_gate(&bundle, Some(RunStatus::Passed), false);
+        assert!(!manual.allowed);
+        assert_eq!(manual.resolved_status, RunStatus::Incomplete);
+
+        bundle.assertions.push(assertion(
+            5,
+            "status_ok",
+            AssertionStatus::Passed,
+            Evaluator::Agent,
+        ));
+        let ok = evaluate_finish_gate(&bundle, None, true);
+        assert_eq!(ok.resolved_status, RunStatus::Passed);
+    }
+
+    #[test]
+    fn latest_assertion_wins_but_history_is_kept_and_extra_failures_count() {
+        let mut bundle = sample_bundle(Tier::Quick);
+        bundle.assertions = vec![
+            assertion(1, "main", AssertionStatus::Failed, Evaluator::Agent),
+            assertion(2, "main", AssertionStatus::Passed, Evaluator::Agent),
+        ];
+        let dec = evaluate_finish_gate(&bundle, None, true);
+        assert_eq!(dec.resolved_status, RunStatus::Passed);
+        let card = render_verdict_markdown(&bundle);
+        assert!(card.contains("(2 records)"));
+
+        bundle.assertions.push(assertion(
+            3,
+            "side_effect",
+            AssertionStatus::Failed,
+            Evaluator::Auto,
+        ));
+        let dec = evaluate_finish_gate(&bundle, None, true);
+        assert_eq!(dec.resolved_status, RunStatus::Failed);
+        assert_eq!(dec.failed_criteria, vec!["side_effect"]);
+    }
+
+    #[test]
+    fn required_evaluator_rejects_agent_self_attestation() {
+        let mut bundle = sample_bundle(Tier::Strict);
+        bundle.spec.criteria[0].required_evaluator = Some(Evaluator::Auto);
+        let dec = evaluate_finish_gate(&bundle, None, true);
+        assert_eq!(dec.resolved_status, RunStatus::Incomplete);
+        assert_eq!(dec.insufficient_evaluator, vec!["main"]);
+        bundle.assertions.push(assertion(
+            9,
+            "main",
+            AssertionStatus::Passed,
+            Evaluator::Auto,
+        ));
+        let dec = evaluate_finish_gate(&bundle, None, true);
+        assert_eq!(dec.resolved_status, RunStatus::Passed);
+    }
+
+    #[test]
+    fn exit_codes_map_statuses() {
+        assert_eq!(RunStatus::Passed.exit_code(), 0);
+        assert_eq!(RunStatus::Failed.exit_code(), 1);
+        assert_eq!(RunStatus::NeedsReview.exit_code(), 2);
+        assert_eq!(RunStatus::Incomplete.exit_code(), 3);
+        assert_eq!(RunStatus::Aborted.exit_code(), 3);
+    }
+
+    #[test]
+    fn seal_digest_is_stable_and_detects_changes() {
+        let bundle = sample_bundle(Tier::Quick);
+        let a = compute_seal_digest(&bundle);
+        let b = compute_seal_digest(&bundle.clone());
+        assert_eq!(a, b);
+        assert!(a.starts_with("sha256:"));
+        let mut tampered = bundle.clone();
+        tampered.assertions[0].status = AssertionStatus::Failed;
+        assert_ne!(a, compute_seal_digest(&tampered));
+        let mut pinned = bundle.clone();
+        pinned.run.pinned = true;
+        pinned.run.updated_at = "2030-01-01T00:00:00.000Z".into();
+        assert_eq!(a, compute_seal_digest(&pinned));
+        assert_eq!(
+            canonical_json(&json!({"b": 1, "a": [true, {"d": null, "c": "x"}]})),
+            r#"{"a":[true,{"c":"x","d":null}],"b":1}"#
+        );
+    }
+
+    #[test]
+    fn mode_is_free_form_but_validated() {
+        assert_eq!(validate_mode("Staging").unwrap(), "staging");
+        assert_eq!(validate_mode("ci-linux.x64").unwrap(), "ci-linux.x64");
+        assert!(validate_mode("").is_err());
+        assert!(validate_mode("-dev").is_err());
+        assert!(validate_mode("prod env").is_err());
+    }
+
+    #[test]
+    fn external_sanitizer_covers_common_secret_shapes() {
+        let input = concat!(
+            "Authorization: Bearer abcdefghijklmnop ",
+            "password=hunter22 api_key: \"k-123456\" ",
+            "AKIAABCDEFGHIJKLMNOP ",
+            "see /var/folders/xy/T/run.log and ~/secrets/a.txt ",
+            "internal http://10.0.0.5:8080/admin public https://example.com/tmp/report ",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIB\n-----END RSA PRIVATE KEY-----"
+        );
+        let out = sanitize_external_text(input, &[]);
+        assert!(!out.contains("abcdefghijklmnop"), "{out}");
+        assert!(!out.contains("hunter22"), "{out}");
+        assert!(!out.contains("k-123456"), "{out}");
+        assert!(!out.contains("AKIAABCDEFGHIJKLMNOP"), "{out}");
+        assert!(!out.contains("/var/folders"), "{out}");
+        assert!(!out.contains("~/secrets"), "{out}");
+        assert!(!out.contains("10.0.0.5"), "{out}");
+        assert!(!out.contains("MIIB"), "{out}");
+        assert!(out.contains("https://example.com/tmp/report"), "{out}");
+        assert!(out.contains("[internal-url]"), "{out}");
     }
 
     #[test]

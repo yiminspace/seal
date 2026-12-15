@@ -1,4 +1,5 @@
-use seal_core::model::{AssertionStatus, RedFlagSeverity, RunBundle, RunStatus};
+use seal_core::digest::short_digest;
+use seal_core::model::{AssertionStatus, RedFlagSeverity, RunBundle, RunStatus, latest_assertions};
 use seal_core::verdict::format_bytes;
 use seal_store::{SealStore, StoreResult};
 use std::fs;
@@ -141,6 +142,7 @@ pre {{ margin: 0; padding: 12px; background: var(--code); overflow-x: auto; font
     <span>Git: <code>{git}</code></span>
     <span>Env: {env}</span>
     <span>Storage: <code>{stored}</code> (raw {raw}, {blobs} blobs)</span>
+    <span>Seal: <code>{seal}</code></span>
   </div>
 "#,
         status = esc(run.status.as_str()),
@@ -156,6 +158,13 @@ pre {{ margin: 0; padding: 12px; background: var(--code); overflow-x: auto; font
         stored = esc(&format_bytes(bundle.storage.stored_bytes)),
         raw = esc(&format_bytes(bundle.storage.raw_bytes)),
         blobs = bundle.storage.blob_count,
+        seal = esc(
+            &run
+                .seal_digest
+                .as_deref()
+                .map(short_digest)
+                .unwrap_or_else(|| "unsealed".to_string())
+        ),
     ));
 
     if let Some(summary) = &run.summary {
@@ -169,12 +178,22 @@ pre {{ margin: 0; padding: 12px; background: var(--code); overflow-x: auto; font
     if !unique_links.is_empty() {
         html.push_str("  <div class=\"links\">\n");
         for l in &unique_links {
-            html.push_str(&format!(
-                "    <a href=\"{}\" target=\"_blank\" rel=\"noopener\">[{}] {}</a>\n",
-                esc(&l.url),
-                esc(&l.kind),
-                esc(&l.label)
-            ));
+            let lower = l.url.trim().to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                html.push_str(&format!(
+                    "    <a href=\"{}\" target=\"_blank\" rel=\"noopener noreferrer\">[{}] {}</a>\n",
+                    esc(l.url.trim()),
+                    esc(&l.kind),
+                    esc(&l.label)
+                ));
+            } else {
+                html.push_str(&format!(
+                    "    <span class=\"muted\" title=\"{}\">[{}] {}</span>\n",
+                    esc(&l.url),
+                    esc(&l.kind),
+                    esc(&l.label)
+                ));
+            }
         }
         html.push_str("  </div>\n");
     }
@@ -223,17 +242,27 @@ pre {{ margin: 0; padding: 12px; background: var(--code); overflow-x: auto; font
         html.push_str("<div class=\"muted\">No assertions recorded.</div>\n");
     } else {
         html.push_str("<table><thead><tr><th>Criterion</th><th>Status</th><th>Evaluator</th><th>Observed</th></tr></thead><tbody>\n");
+        let latest_ids: Vec<i64> = latest_assertions(&bundle.assertions)
+            .iter()
+            .map(|a| a.id)
+            .collect();
         for a in &bundle.assertions {
             let pill = match a.status {
                 AssertionStatus::Passed => "passed",
                 AssertionStatus::Failed => "failed",
                 AssertionStatus::Skipped => "skipped",
             };
+            let superseded = if latest_ids.contains(&a.id) {
+                ""
+            } else {
+                " <span class=\"muted\">(superseded)</span>"
+            };
             let actual_s = serde_json::to_string(&a.actual).unwrap_or_default();
             html.push_str(&format!(
-                "<tr><td><code>{}</code> {}</td><td><span class=\"pill {}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td></tr>\n",
+                "<tr><td><code>{}</code> {}{}</td><td><span class=\"pill {}\">{}</span></td><td><code>{}</code></td><td><code>{}</code></td></tr>\n",
                 esc(&a.criterion_id),
                 esc(&a.name),
+                superseded,
                 pill,
                 esc(a.status.as_str()),
                 esc(a.evaluator.as_str()),
@@ -312,6 +341,34 @@ pre {{ margin: 0; padding: 12px; background: var(--code); overflow-x: auto; font
     }
     if run.diff_blob_sha.is_none() && bundle.artifacts.is_empty() {
         html.push_str("<div class=\"muted\">No diff or artifacts attached.</div>\n");
+    }
+    if !bundle.baseline_files.is_empty() {
+        let rows: Vec<String> = bundle
+            .baseline_files
+            .iter()
+            .map(|f| {
+                let detail = match (&f.symlink_target, &f.sha256) {
+                    (Some(t), _) => format!("symlink → {t}"),
+                    (None, Some(sha)) => format!(
+                        "{} · sha256 {}{}",
+                        format_bytes(f.size),
+                        &sha[..sha.len().min(12)],
+                        if f.captured {
+                            " · captured"
+                        } else {
+                            " · hash only"
+                        }
+                    ),
+                    (None, None) => format_bytes(f.size),
+                };
+                format!("{}  ({})", f.path, detail)
+            })
+            .collect();
+        html.push_str(&format!(
+            "<details><summary><span>untracked files at baseline</span><span class=\"muted\">{}</span></summary><pre>{}</pre></details>\n",
+            bundle.baseline_files.len(),
+            esc(&rows.join("\n"))
+        ));
     }
     html.push_str("</div>\n");
 

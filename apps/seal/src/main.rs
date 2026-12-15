@@ -2,21 +2,22 @@ mod self_update;
 mod updater;
 
 use clap::{Args, Parser, Subcommand};
-use seal_core::gate::evaluate_finish_gate;
 use seal_core::model::*;
 use seal_core::spec::{build_quick_spec, placeholder_paths, spec_template, validate_spec_value};
 use seal_core::verdict::{format_bytes, render_external_report, render_verdict_markdown};
 use seal_runner::exec::{ExecOptions, run_exec};
 use seal_runner::git::capture_git_baseline;
 use seal_runner::html::export_single_file_html;
-use seal_store::{CreateRunInput, ListFilter, SealStore};
+use seal_store::{BaselineFileInput, CreateRunInput, ListFilter, SealStore};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::str::FromStr;
+
+const EXIT_ERROR: u8 = 4;
 
 #[derive(Parser)]
 #[command(
@@ -54,8 +55,12 @@ enum Commands {
     Link(LinkArgs),
     #[command(about = "Update the one-line environment summary for a run")]
     Env(EnvArgs),
-    #[command(about = "Finalize a run through the red-flag gate and print its Verdict Card")]
+    #[command(
+        about = "Finalize and seal a run through the red-flag gate, then print its Verdict Card"
+    )]
     Finish(FinishArgs),
+    #[command(about = "Recompute a sealed run's digest and re-hash its stored evidence")]
+    Verify(VerifyArgs),
     #[command(about = "Print the compact Verdict Card for a run")]
     Verdict(VerdictArgs),
     #[command(about = "Render a report (use --external for secret-scrubbed Markdown)")]
@@ -91,7 +96,11 @@ struct StartArgs {
         help = "Target service name (required in quick mode if --spec is omitted)"
     )]
     service: Option<String>,
-    #[arg(long, default_value = "local", help = "Execution mode: local | dev")]
+    #[arg(
+        long,
+        default_value = "local",
+        help = "Free-form environment label (e.g. local, dev, staging, ci)"
+    )]
     mode: String,
     #[arg(long, help = "Enable strict formal-acceptance mode (requires --spec)")]
     strict: bool,
@@ -174,6 +183,22 @@ struct ExecArgs {
     quiet: bool,
     #[arg(long)]
     correlation: Option<String>,
+    #[arg(
+        long,
+        default_value_t = 0,
+        help = "Exit code that counts as success for this step"
+    )]
+    expect_exit: i32,
+    #[arg(
+        long,
+        help = "Record a non-matching exit or timeout as a warning instead of a blocker"
+    )]
+    allow_fail: bool,
+    #[arg(
+        long,
+        help = "Inherit stdin and stay in the terminal's process group (no group kill on timeout)"
+    )]
+    interactive: bool,
     #[arg(last = true, required = true)]
     cmd: Vec<String>,
 }
@@ -278,6 +303,18 @@ struct FinishArgs {
     auto: bool,
     #[arg(long)]
     summary: Option<String>,
+    #[arg(
+        long,
+        help = "Skip re-capturing the git baseline at finish (recorded as a warning)"
+    )]
+    skip_baseline_check: bool,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct VerifyArgs {
+    run_id: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -408,12 +445,127 @@ fn resolve_target_run(
 ) -> Result<String, String> {
     match store.resolve_run_id(explicit) {
         Ok(id) => Ok(id),
-        Err(_) if allow_latest && explicit.is_none() => store
-            .latest_run_id()
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| "no runs recorded yet".to_string()),
+        Err(_) if allow_latest && explicit.is_none() => {
+            let latest = store
+                .latest_run_id()
+                .map_err(|err| err.to_string())?
+                .ok_or_else(|| "no runs recorded yet".to_string())?;
+            eprintln!("seal: no run id given; using latest run {latest}");
+            Ok(latest)
+        }
         Err(e) => Err(e.to_string()),
     }
+}
+
+fn step_identity(store: &SealStore, run_id: &str) -> Option<String> {
+    let step_id = std::env::var("SEAL_STEP_ID").ok()?;
+    let token = std::env::var("SEAL_STEP_TOKEN").ok()?;
+    match store.verify_step_token(run_id, step_id.trim(), token.trim()) {
+        Ok(true) => Some(step_id.trim().to_string()),
+        _ => None,
+    }
+}
+
+fn baseline_inputs(baseline: &seal_runner::git::GitBaseline) -> Vec<BaselineFileInput> {
+    baseline
+        .untracked_files
+        .iter()
+        .map(|f| BaselineFileInput {
+            record: f.record.clone(),
+            content: f.content.clone(),
+        })
+        .collect()
+}
+
+fn record_seal_flag(
+    store: &SealStore,
+    run_id: &str,
+    code: &str,
+    severity: RedFlagSeverity,
+    msg: &str,
+    evidence: Value,
+) -> Result<(), String> {
+    if store
+        .has_red_flag(run_id, code, &evidence)
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    let rf = store
+        .add_red_flag(run_id, None, code, severity, msg, &evidence, "seal")
+        .map_err(|e| e.to_string())?;
+    let tag = if rf.allowed_by_spec {
+        "ALLOWED"
+    } else {
+        rf.severity.as_str()
+    };
+    eprintln!("[seal][flag:{tag}] {code}: {msg}");
+    Ok(())
+}
+
+fn check_baseline_drift(store: &SealStore, run: &RunRecord) -> Result<(), String> {
+    let Some(repo) = run.repo_path.as_deref() else {
+        return Ok(());
+    };
+    if run.baseline_tracked_sha.is_none() {
+        return Ok(());
+    }
+    let current = match capture_git_baseline(Path::new(repo)) {
+        Ok(b) => b,
+        Err(err) => {
+            return record_seal_flag(
+                store,
+                &run.id,
+                "baseline_unavailable",
+                RedFlagSeverity::Warning,
+                &format!("could not re-capture baseline at finish: {err}"),
+                json!({"repo": repo}),
+            );
+        }
+    };
+    store
+        .append_event(
+            &run.id,
+            None,
+            "baseline.finish",
+            "seal",
+            &json!({
+                "head": current.head,
+                "tracked_sha": current.tracked_sha,
+                "untracked_sha": current.untracked_sha,
+            }),
+            &Value::Object(Default::default()),
+        )
+        .map_err(|e| e.to_string())?;
+    if current.tracked_sha != run.baseline_tracked_sha {
+        record_seal_flag(
+            store,
+            &run.id,
+            "baseline_drift",
+            RedFlagSeverity::Blocker,
+            "HEAD or tracked changes differ from the baseline frozen at start; evidence may not match the code under test",
+            json!({
+                "start_head": run.git_head,
+                "finish_head": current.head,
+                "start_tracked_sha": run.baseline_tracked_sha,
+                "finish_tracked_sha": current.tracked_sha,
+            }),
+        )?;
+    }
+    if run.baseline_untracked_sha.is_some() && current.untracked_sha != run.baseline_untracked_sha {
+        record_seal_flag(
+            store,
+            &run.id,
+            "baseline_untracked_changed",
+            RedFlagSeverity::Warning,
+            "untracked files changed since the baseline was frozen",
+            json!({
+                "start_untracked_sha": run.baseline_untracked_sha,
+                "finish_untracked_sha": current.untracked_sha,
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 fn run_cli(cli: Cli) -> Result<i32, String> {
@@ -515,7 +667,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             let title = args.title.or(args.name_flag).ok_or_else(|| {
                 "missing run title: pass `seal start \"<title>\" ...`".to_string()
             })?;
-            let mode = RunMode::from_str(&args.mode)?;
+            let mode = validate_mode(&args.mode)?;
             let tier = if args.strict {
                 Tier::Strict
             } else {
@@ -579,6 +731,9 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                     git_dirty: baseline.as_ref().map(|b| b.dirty).unwrap_or(false),
                     diff_bytes: baseline.as_ref().and_then(|b| b.diff_bytes.clone()),
                     untracked_bytes: baseline.as_ref().and_then(|b| b.untracked_bytes.clone()),
+                    baseline_tracked_sha: baseline.as_ref().and_then(|b| b.tracked_sha.clone()),
+                    baseline_untracked_sha: baseline.as_ref().and_then(|b| b.untracked_sha.clone()),
+                    baseline_files: baseline.as_ref().map(baseline_inputs).unwrap_or_default(),
                     env_summary: args.env_summary,
                     labels,
                     metadata,
@@ -609,10 +764,28 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                     timeout_secs: args.timeout,
                     echo: !args.quiet,
                     correlation: corr,
+                    expect_exit: args.expect_exit,
+                    allow_fail: args.allow_fail,
+                    interactive: args.interactive,
                 },
             )
             .map_err(|e| e.to_string())?;
-            Ok(outcome.exit_code.unwrap_or(1))
+            if outcome.directives_rejected > 0 {
+                eprintln!(
+                    "seal: ignored {} untrusted @@SEAL assert line(s); emit `@@SEAL:$SEAL_STEP_TOKEN {{...}}` instead",
+                    outcome.directives_rejected
+                );
+            }
+            if let Some(sig) = outcome.interrupted_by {
+                return Ok(128 + sig);
+            }
+            if outcome.status == StepStatus::Passed {
+                return Ok(0);
+            }
+            Ok(match outcome.exit_code {
+                Some(0) | None => 1,
+                Some(code) => code,
+            })
         }
         Commands::Flag(args) => {
             let store = SealStore::open_default().map_err(|e| e.to_string())?;
@@ -624,7 +797,15 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 .map(parse_json_or_text)
                 .unwrap_or_else(|| json!({}));
             let rf = store
-                .add_red_flag(&run_id, None, &args.code, sev, &args.msg, &ev, &args.source)
+                .add_red_flag(
+                    &run_id,
+                    step_identity(&store, &run_id).as_deref(),
+                    &args.code,
+                    sev,
+                    &args.msg,
+                    &ev,
+                    &args.source,
+                )
                 .map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -639,7 +820,16 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 "missing criterion ID (pass positional argument or --criterion)".to_string()
             })?;
             let status = AssertionStatus::from_str(&args.status)?;
-            let evaluator = Evaluator::from_str(&args.evaluator)?;
+            let requested = Evaluator::from_str(&args.evaluator)?;
+            let step_id = step_identity(&store, &run_id);
+            let evaluator = if requested == Evaluator::Auto && step_id.is_none() {
+                eprintln!(
+                    "seal: evaluator 'auto' is reserved for probes running inside `seal exec` (valid SEAL_STEP_TOKEN); recording as 'agent'"
+                );
+                Evaluator::Agent
+            } else {
+                requested
+            };
             let actual = parse_json_or_text(&args.actual);
             let details = args.details.as_deref().map(parse_json_or_text);
             let record = store
@@ -651,6 +841,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                     evaluator,
                     args.source.as_deref(),
                     details.as_ref(),
+                    step_id.as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
             println!(
@@ -672,7 +863,14 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 .unwrap_or_else(|| json!({}));
             let corr = parse_json_object(args.correlation.as_deref())?;
             let ev = store
-                .append_event(&run_id, None, &ev_type, &args.source, &payload, &corr)
+                .append_event(
+                    &run_id,
+                    step_identity(&store, &run_id).as_deref(),
+                    &ev_type,
+                    &args.source,
+                    &payload,
+                    &corr,
+                )
                 .map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -687,7 +885,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             let art = store
                 .add_artifact_from_file(
                     &run_id,
-                    None,
+                    step_identity(&store, &run_id).as_deref(),
                     &args.file,
                     args.name.as_deref(),
                     &args.kind,
@@ -735,10 +933,26 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 .as_deref()
                 .map(RunStatus::from_str)
                 .transpose()?;
-            let bundle = store.load_bundle(&run_id).map_err(|e| e.to_string())?;
-            let decision = evaluate_finish_gate(&bundle, requested, args.auto);
+            let run = store.ensure_open(&run_id).map_err(|e| e.to_string())?;
+            if args.skip_baseline_check {
+                if run.repo_path.is_some() {
+                    record_seal_flag(
+                        &store,
+                        &run_id,
+                        "baseline_check_skipped",
+                        RedFlagSeverity::Warning,
+                        "baseline re-capture at finish was skipped by the caller",
+                        json!({}),
+                    )?;
+                }
+            } else {
+                check_baseline_drift(&store, &run)?;
+            }
+            let (decision, sealed) = store
+                .finish_with_gate(&run_id, requested, args.auto, args.summary.as_deref())
+                .map_err(|e| e.to_string())?;
 
-            if !decision.allowed {
+            if sealed.is_none() {
                 if args.json {
                     println!(
                         "{}",
@@ -750,10 +964,6 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 return Ok(2);
             }
 
-            let summary = args.summary.as_deref().or(decision.reason.as_deref());
-            store
-                .finish_run(&run_id, decision.resolved_status, summary)
-                .map_err(|e| e.to_string())?;
             let final_bundle = store.load_bundle(&run_id).map_err(|e| e.to_string())?;
             if args.json {
                 println!(
@@ -767,7 +977,56 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             } else {
                 print!("{}", render_verdict_markdown(&final_bundle));
             }
-            Ok(0)
+            Ok(final_bundle.run.status.exit_code())
+        }
+        Commands::Verify(args) => {
+            let store = SealStore::open_default().map_err(|e| e.to_string())?;
+            let run_id = resolve_target_run(&store, args.run_id.as_deref(), true)?;
+            let report = store.verify_run(&run_id).map_err(|e| e.to_string())?;
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else if report.ok {
+                println!(
+                    "OK {} sealed as '{}' · {} · {} blob(s) re-hashed",
+                    report.run_id, report.status, report.computed_digest, report.blobs_checked
+                );
+            } else if !report.sealed {
+                println!(
+                    "UNSEALED {} (status '{}'): no digest recorded yet{}",
+                    report.run_id,
+                    report.status,
+                    if report.status == RunStatus::Running {
+                        "; finish the run first"
+                    } else {
+                        " (legacy run finished before v0.2.0)"
+                    }
+                );
+            } else {
+                println!("TAMPERED {}", report.run_id);
+                if !report.digest_matches {
+                    println!(
+                        "  digest: stored {} != computed {}",
+                        report.stored_digest.as_deref().unwrap_or("-"),
+                        report.computed_digest
+                    );
+                }
+                if !report.spec_matches {
+                    println!("  spec body no longer matches spec_sha256");
+                }
+                for issue in &report.blob_issues {
+                    println!("  {issue}");
+                }
+            }
+            Ok(if report.ok {
+                0
+            } else if report.sealed {
+                1
+            } else {
+                3
+            })
         }
         Commands::Verdict(args) => {
             let store = SealStore::open_default().map_err(|e| e.to_string())?;
@@ -889,7 +1148,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 .as_deref()
                 .map(RunStatus::from_str)
                 .transpose()?;
-            let mode = args.mode.as_deref().map(RunMode::from_str).transpose()?;
+            let mode = args.mode.as_deref().map(validate_mode).transpose()?;
             let label = match &args.label {
                 Some(raw) => {
                     let (k, v) = raw
@@ -931,7 +1190,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                     "{pin} {}  [{:12}]  {:5}/{:6}  {:>8}  {:<10}  {}/{}  {}  ({})",
                     i.id,
                     i.status.as_str(),
-                    i.mode.as_str(),
+                    i.mode,
                     i.tier.as_str(),
                     format_bytes(i.stored_bytes),
                     flag_str,
@@ -1015,7 +1274,7 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(msg) => {
             eprintln!("seal: {msg}");
-            ExitCode::from(1)
+            ExitCode::from(EXIT_ERROR)
         }
     }
 }

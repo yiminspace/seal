@@ -284,6 +284,7 @@ pub fn spec_template(
             }),
             forbidden_side_effects: vec!["<forbidden side effect>".into()],
             probes: vec!["<evidence source, e.g. HTTP response / logs / database>".into()],
+            required_evaluator: None,
         })
         .collect();
 
@@ -341,6 +342,7 @@ pub fn build_quick_spec(
             expected: json!({"behavior": title}),
             forbidden_side_effects: forbids.to_vec(),
             probes: vec!["real-chain".into()],
+            required_evaluator: None,
         }]
     } else if expects.len() == 1 {
         vec![Criterion {
@@ -350,6 +352,7 @@ pub fn build_quick_spec(
             expected: json!({"behavior": expects[0]}),
             forbidden_side_effects: forbids.to_vec(),
             probes: vec!["real-chain".into()],
+            required_evaluator: None,
         }]
     } else {
         expects
@@ -362,6 +365,7 @@ pub fn build_quick_spec(
                 expected: json!({"behavior": exp}),
                 forbidden_side_effects: forbids.to_vec(),
                 probes: vec!["real-chain".into()],
+                required_evaluator: None,
             })
             .collect()
     };
