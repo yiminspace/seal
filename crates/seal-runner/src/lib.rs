@@ -181,6 +181,64 @@ mod tests {
     }
 
     #[test]
+    fn flooding_output_cannot_starve_the_timeout() {
+        let dir = tempdir().unwrap();
+        let store = SealStore::open(dir.path()).unwrap();
+        let run = new_run(&store);
+        let mut opts = sh("flood", "yes seal-flood-line".into());
+        opts.timeout_secs = Some(1);
+        let began = Instant::now();
+        let outcome = run_exec(&store, &run.id, opts).unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(15),
+            "flood timeout took {:?}",
+            began.elapsed()
+        );
+        assert_eq!(outcome.status, StepStatus::Timeout);
+    }
+
+    #[test]
+    fn failing_tokened_directive_is_reported() {
+        let dir = tempdir().unwrap();
+        let store = SealStore::open(dir.path()).unwrap();
+        let spec =
+            build_quick_spec("strict", "orders-api", Some("strict-case"), &[], &[], &[]).unwrap();
+        let run = store
+            .create_run(CreateRunInput {
+                title: "strict".into(),
+                tier: Tier::Strict,
+                mode: "local".into(),
+                spec,
+                hot_group_id: None,
+                previous_run_id: None,
+                repo_path: None,
+                git_branch: None,
+                git_head: None,
+                git_dirty: false,
+                diff_bytes: None,
+                untracked_bytes: None,
+                baseline_tracked_sha: None,
+                baseline_untracked_sha: None,
+                baseline_files: vec![],
+                env_summary: None,
+                labels: BTreeMap::new(),
+                metadata: json!({}),
+            })
+            .unwrap();
+        let script = "echo \"@@SEAL:$SEAL_STEP_TOKEN {\\\"type\\\":\\\"assert\\\",\\\"criterion\\\":\\\"typo\\\",\\\"status\\\":\\\"passed\\\"}\"".to_string();
+        let outcome = run_exec(&store, &run.id, sh("typo", script)).unwrap();
+        assert_eq!(outcome.directives_failed, 1);
+        let bundle = store.load_bundle(&run.id).unwrap();
+        assert!(bundle.assertions.is_empty());
+        assert!(
+            bundle
+                .events
+                .iter()
+                .any(|e| e.event_type == "protocol.error")
+        );
+    }
+
+    #[test]
     fn background_children_do_not_hang_exec_after_exit() {
         let dir = tempdir().unwrap();
         let store = SealStore::open(dir.path()).unwrap();

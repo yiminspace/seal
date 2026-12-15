@@ -59,6 +59,7 @@ pub fn seal_payload(bundle: &RunBundle) -> Value {
             "created_at": run.created_at,
             "finished_at": run.finished_at,
         },
+        "spec": serde_json::to_value(&bundle.spec).unwrap_or(Value::Null),
         "steps": bundle.steps.iter().map(|s| json!({
             "id": s.id,
             "seq": s.seq,

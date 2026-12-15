@@ -6,6 +6,7 @@ use blob_store::{
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use seal_core::digest::compute_seal_digest;
+use seal_core::gate::{GateDecision, evaluate_finish_gate};
 use seal_core::model::*;
 use seal_core::spec::spec_sha256;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,7 @@ pub struct VerifyReport {
     pub stored_digest: Option<String>,
     pub computed_digest: String,
     pub digest_matches: bool,
+    pub spec_matches: bool,
     pub blobs_checked: usize,
     pub blob_issues: Vec<String>,
     pub ok: bool,
@@ -137,9 +139,9 @@ impl SealStore {
         let db_path = home.join("seal.sqlite3");
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             PRAGMA busy_timeout = 5000;",
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
         )?;
         Self::ensure_schema(&conn)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
@@ -179,6 +181,15 @@ impl SealStore {
     }
 
     fn ensure_schema(conn: &Connection) -> StoreResult<()> {
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if current == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::Invalid(format!(
+                "database schema v{current} is newer than this seal binary supports (v{SCHEMA_VERSION}); run `seal update`"
+            )));
+        }
         conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;")?;
         let result = (|| -> StoreResult<()> {
             let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -252,30 +263,26 @@ impl SealStore {
         Ok(stored)
     }
 
-    pub fn put_blob_path(&self, path: &Path, media_type: &str) -> StoreResult<StoredBlob> {
-        let stored = write_blob_from_path(&self.blobs_dir(), path, media_type)?;
-        self.register_blob(&stored)?;
-        Ok(stored)
-    }
-
-    fn put_stream(
+    fn stage_stream(
         &self,
         source: StreamSource<'_>,
         media_type: &str,
-    ) -> StoreResult<Option<(String, u64)>> {
+    ) -> StoreResult<Option<StoredBlob>> {
         match source {
             StreamSource::Bytes([]) => Ok(None),
             StreamSource::Bytes(bytes) => {
-                let stored = self.put_blob(bytes, media_type)?;
-                Ok(Some((stored.sha256, stored.raw_bytes)))
+                Ok(Some(write_blob(&self.blobs_dir(), bytes, media_type)?))
             }
             StreamSource::File(path) => {
                 let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                 if len == 0 {
                     return Ok(None);
                 }
-                let stored = self.put_blob_path(path, media_type)?;
-                Ok(Some((stored.sha256, stored.raw_bytes)))
+                Ok(Some(write_blob_from_path(
+                    &self.blobs_dir(),
+                    path,
+                    media_type,
+                )?))
             }
         }
     }
@@ -316,7 +323,50 @@ impl SealStore {
         let spec_body = serde_json::to_string(&input.spec)?;
         let allowed_flags_json = serde_json::to_string(&input.spec.allowed_red_flags)?;
 
-        self.conn.execute(
+        let blobs_dir = self.blobs_dir();
+        let mut staged: Vec<StoredBlob> = Vec::new();
+        let diff_blob_sha = match input.diff_bytes {
+            Some(bytes) if !bytes.is_empty() => {
+                let blob = write_blob(&blobs_dir, &bytes, "text/plain")?;
+                let sha = blob.sha256.clone();
+                staged.push(blob);
+                Some(sha)
+            }
+            _ => None,
+        };
+        let untracked_blob_sha = match input.untracked_bytes {
+            Some(bytes) if !bytes.is_empty() => {
+                let blob = write_blob(&blobs_dir, &bytes, "application/json")?;
+                let sha = blob.sha256.clone();
+                staged.push(blob);
+                Some(sha)
+            }
+            _ => None,
+        };
+
+        let run_id = new_id("seal");
+        let labels_json = serde_json::to_string(&input.labels)?;
+        let metadata_json = serde_json::to_string(&input.metadata)?;
+        let mode = validate_mode(&input.mode).map_err(StoreError::Invalid)?;
+
+        let mut baseline_rows = Vec::with_capacity(input.baseline_files.len());
+        for file in &input.baseline_files {
+            if let Some(content) = &file.content {
+                let mt = guess_media_type(&file.record.path);
+                let stored = write_blob(&blobs_dir, content, mt)?;
+                if file.record.sha256.as_deref() != Some(stored.sha256.as_str()) {
+                    return Err(StoreError::Invalid(format!(
+                        "baseline file hash mismatch for {}",
+                        file.record.path
+                    )));
+                }
+                staged.push(stored);
+            }
+            baseline_rows.push(file.record.clone());
+        }
+
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT OR IGNORE INTO specs (sha256, spec_id, name, service, tier, criteria_count, allowed_red_flags_json, body_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
@@ -331,39 +381,9 @@ impl SealStore {
                 now
             ],
         )?;
-
-        let diff_blob_sha = match input.diff_bytes {
-            Some(bytes) if !bytes.is_empty() => Some(self.put_blob(&bytes, "text/plain")?.sha256),
-            _ => None,
-        };
-        let untracked_blob_sha = match input.untracked_bytes {
-            Some(bytes) if !bytes.is_empty() => {
-                Some(self.put_blob(&bytes, "application/json")?.sha256)
-            }
-            _ => None,
-        };
-
-        let run_id = new_id("seal");
-        let labels_json = serde_json::to_string(&input.labels)?;
-        let metadata_json = serde_json::to_string(&input.metadata)?;
-        let mode = validate_mode(&input.mode).map_err(StoreError::Invalid)?;
-
-        let mut baseline_rows = Vec::with_capacity(input.baseline_files.len());
-        for file in &input.baseline_files {
-            if let Some(content) = &file.content {
-                let mt = guess_media_type(&file.record.path);
-                let stored = self.put_blob(content, mt)?;
-                if file.record.sha256.as_deref() != Some(stored.sha256.as_str()) {
-                    return Err(StoreError::Invalid(format!(
-                        "baseline file hash mismatch for {}",
-                        file.record.path
-                    )));
-                }
-            }
-            baseline_rows.push(file.record.clone());
+        for blob in &staged {
+            self.register_blob(blob)?;
         }
-
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO runs (
                 id, title, tier, service, category_id, mode, status,
@@ -573,17 +593,33 @@ impl SealStore {
         Ok(serde_json::from_str(&body)?)
     }
 
+    fn with_write_tx<T>(&self, f: impl FnOnce() -> StoreResult<T>) -> StoreResult<T> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let value = f()?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    fn with_open_run<T>(
+        &self,
+        run_id: &str,
+        f: impl FnOnce(&RunRecord) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        self.with_write_tx(|| {
+            let run = self.ensure_open(run_id)?;
+            f(&run)
+        })
+    }
+
     pub fn update_env_summary(&self, run_id: &str, env_summary: &str) -> StoreResult<()> {
-        self.ensure_open(run_id)?;
-        let now = utc_now();
-        let updated = self.conn.execute(
-            "UPDATE runs SET env_summary = ?1, updated_at = ?2 WHERE id = ?3",
-            params![env_summary, now, run_id],
-        )?;
-        if updated == 0 {
-            return Err(StoreError::RunNotFound(run_id.to_string()));
-        }
-        Ok(())
+        self.with_open_run(run_id, |_| {
+            let now = utc_now();
+            self.conn.execute(
+                "UPDATE runs SET env_summary = ?1, updated_at = ?2 WHERE id = ?3",
+                params![env_summary, now, run_id],
+            )?;
+            Ok(())
+        })
     }
 
     pub fn set_pinned(&self, run_id: &str, pinned: bool) -> StoreResult<()> {
@@ -609,39 +645,39 @@ impl SealStore {
         correlation: &Value,
         token: Option<&str>,
     ) -> StoreResult<StepRecord> {
-        self.ensure_open(run_id)?;
         let now = utc_now();
         let step_id = new_id("step");
         let argv_json = serde_json::to_string(argv)?;
         let corr_json = serde_json::to_string(correlation)?;
         let token_sha = token.map(|t| hex::encode(Sha256::digest(t.as_bytes())));
 
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = ?1",
-            params![run_id],
-            |r| r.get(0),
-        )?;
-        tx.execute(
-            "INSERT INTO steps (
-                id, run_id, seq, name, kind, argv_json, cwd, exit_code, status,
-                stdout_blob_sha, stderr_blob_sha, stdout_bytes, stderr_bytes,
-                correlation_json, started_at, duration_ms, token_sha256
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'running', NULL, NULL, 0, 0, ?8, ?9, NULL, ?10)",
-            params![
-                step_id,
-                run_id,
-                seq,
-                name,
-                kind.as_str(),
-                argv_json,
-                cwd,
-                corr_json,
-                now,
-                token_sha
-            ],
-        )?;
-        tx.commit()?;
+        let seq = self.with_open_run(run_id, |_| {
+            let seq: i64 = self.conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM steps WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get(0),
+            )?;
+            self.conn.execute(
+                "INSERT INTO steps (
+                    id, run_id, seq, name, kind, argv_json, cwd, exit_code, status,
+                    stdout_blob_sha, stderr_blob_sha, stdout_bytes, stderr_bytes,
+                    correlation_json, started_at, duration_ms, token_sha256
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, 'running', NULL, NULL, 0, 0, ?8, ?9, NULL, ?10)",
+                params![
+                    step_id,
+                    run_id,
+                    seq,
+                    name,
+                    kind.as_str(),
+                    argv_json,
+                    cwd,
+                    corr_json,
+                    now,
+                    token_sha
+                ],
+            )?;
+            Ok(seq)
+        })?;
 
         Ok(StepRecord {
             id: step_id,
@@ -672,33 +708,32 @@ impl SealStore {
         stderr: StreamSource<'_>,
         duration_ms: i64,
     ) -> StoreResult<()> {
-        let (stdout_sha, stdout_len) = match self.put_stream(stdout, "text/plain")? {
-            Some((sha, len)) => (Some(sha), len),
-            None => (None, 0),
-        };
-        let (stderr_sha, stderr_len) = match self.put_stream(stderr, "text/plain")? {
-            Some((sha, len)) => (Some(sha), len),
-            None => (None, 0),
-        };
+        let stdout_blob = self.stage_stream(stdout, "text/plain")?;
+        let stderr_blob = self.stage_stream(stderr, "text/plain")?;
 
-        self.conn.execute(
-            "UPDATE steps
-             SET status = ?1, exit_code = ?2, stdout_blob_sha = ?3, stderr_blob_sha = ?4,
-                 stdout_bytes = ?5, stderr_bytes = ?6, duration_ms = ?7
-             WHERE id = ?8 AND status = 'running'
-               AND (SELECT status FROM runs WHERE runs.id = steps.run_id) = 'running'",
-            params![
-                status.as_str(),
-                exit_code,
-                stdout_sha,
-                stderr_sha,
-                stdout_len as i64,
-                stderr_len as i64,
-                duration_ms,
-                step_id
-            ],
-        )?;
-        Ok(())
+        self.with_write_tx(|| {
+            for blob in [&stdout_blob, &stderr_blob].into_iter().flatten() {
+                self.register_blob(blob)?;
+            }
+            self.conn.execute(
+                "UPDATE steps
+                 SET status = ?1, exit_code = ?2, stdout_blob_sha = ?3, stderr_blob_sha = ?4,
+                     stdout_bytes = ?5, stderr_bytes = ?6, duration_ms = ?7
+                 WHERE id = ?8 AND status = 'running'
+                   AND (SELECT status FROM runs WHERE runs.id = steps.run_id) = 'running'",
+                params![
+                    status.as_str(),
+                    exit_code,
+                    stdout_blob.as_ref().map(|b| b.sha256.clone()),
+                    stderr_blob.as_ref().map(|b| b.sha256.clone()),
+                    stdout_blob.as_ref().map(|b| b.raw_bytes).unwrap_or(0) as i64,
+                    stderr_blob.as_ref().map(|b| b.raw_bytes).unwrap_or(0) as i64,
+                    duration_ms,
+                    step_id
+                ],
+            )?;
+            Ok(())
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -712,43 +747,43 @@ impl SealStore {
         evidence: &Value,
         source: &str,
     ) -> StoreResult<RedFlagRecord> {
-        let run = self.ensure_open(run_id)?;
-        let spec = self.load_spec(&run.spec_sha256)?;
-        let allowed_by_spec = spec.allowed_red_flags.iter().any(|c| c == code);
-        let now = utc_now();
         let ev_json = serde_json::to_string(evidence)?;
-
-        self.conn.execute(
-            "INSERT INTO red_flags (run_id, step_id, code, severity, message, evidence_json, source, allowed_by_spec, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                run_id,
-                step_id,
-                code,
-                severity.as_str(),
-                message,
-                ev_json,
-                source,
-                if allowed_by_spec { 1i64 } else { 0i64 },
-                now
-            ],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        self.conn.execute(
-            "UPDATE runs SET updated_at = ?1 WHERE id = ?2",
-            params![now, run_id],
-        )?;
-        Ok(RedFlagRecord {
-            id,
-            run_id: run_id.to_string(),
-            step_id: step_id.map(str::to_string),
-            code: code.to_string(),
-            severity,
-            message: message.to_string(),
-            evidence: evidence.clone(),
-            source: source.to_string(),
-            allowed_by_spec,
-            created_at: now,
+        self.with_open_run(run_id, |run| {
+            let spec = self.load_spec(&run.spec_sha256)?;
+            let allowed_by_spec = spec.allowed_red_flags.iter().any(|c| c == code);
+            let now = utc_now();
+            self.conn.execute(
+                "INSERT INTO red_flags (run_id, step_id, code, severity, message, evidence_json, source, allowed_by_spec, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    run_id,
+                    step_id,
+                    code,
+                    severity.as_str(),
+                    message,
+                    ev_json,
+                    source,
+                    if allowed_by_spec { 1i64 } else { 0i64 },
+                    now
+                ],
+            )?;
+            let id = self.conn.last_insert_rowid();
+            self.conn.execute(
+                "UPDATE runs SET updated_at = ?1 WHERE id = ?2",
+                params![now, run_id],
+            )?;
+            Ok(RedFlagRecord {
+                id,
+                run_id: run_id.to_string(),
+                step_id: step_id.map(str::to_string),
+                code: code.to_string(),
+                severity,
+                message: message.to_string(),
+                evidence: evidence.clone(),
+                source: source.to_string(),
+                allowed_by_spec,
+                created_at: now,
+            })
         })
     }
 
@@ -774,63 +809,60 @@ impl SealStore {
         details: Option<&Value>,
         step_id: Option<&str>,
     ) -> StoreResult<AssertionRecord> {
-        let run = self.ensure_open(run_id)?;
-        let spec = self.load_spec(&run.spec_sha256)?;
-
-        let criterion = spec.criteria.iter().find(|c| c.id == criterion_id);
-        let (name, expected) = match criterion {
-            Some(c) => (c.name.clone(), c.expected.clone()),
-            None if run.tier == Tier::Quick => (criterion_id.to_string(), Value::Null),
-            None => {
-                let valid: Vec<&str> = spec.criteria.iter().map(|c| c.id.as_str()).collect();
-                return Err(StoreError::Invalid(format!(
-                    "criterion '{criterion_id}' not found in strict spec (available: {})",
-                    valid.join(", ")
-                )));
-            }
-        };
-
-        let now = utc_now();
-        let expected_json = serde_json::to_string(&expected)?;
         let actual_json = serde_json::to_string(actual)?;
         let details_json = details.map(serde_json::to_string).transpose()?;
-
-        self.conn.execute(
-            "INSERT INTO assertions (run_id, criterion_id, name, expected_json, actual_json, status, evaluator, source, details_json, step_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            params![
-                run_id,
-                criterion_id,
+        self.with_open_run(run_id, |run| {
+            let spec = self.load_spec(&run.spec_sha256)?;
+            let criterion = spec.criteria.iter().find(|c| c.id == criterion_id);
+            let (name, expected) = match criterion {
+                Some(c) => (c.name.clone(), c.expected.clone()),
+                None if run.tier == Tier::Quick => (criterion_id.to_string(), Value::Null),
+                None => {
+                    let valid: Vec<&str> = spec.criteria.iter().map(|c| c.id.as_str()).collect();
+                    return Err(StoreError::Invalid(format!(
+                        "criterion '{criterion_id}' not found in strict spec (available: {})",
+                        valid.join(", ")
+                    )));
+                }
+            };
+            let now = utc_now();
+            let expected_json = serde_json::to_string(&expected)?;
+            self.conn.execute(
+                "INSERT INTO assertions (run_id, criterion_id, name, expected_json, actual_json, status, evaluator, source, details_json, step_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                params![
+                    run_id,
+                    criterion_id,
+                    name,
+                    expected_json,
+                    actual_json,
+                    status.as_str(),
+                    evaluator.as_str(),
+                    source,
+                    details_json,
+                    step_id,
+                    now
+                ],
+            )?;
+            let id = self.conn.last_insert_rowid();
+            self.conn.execute(
+                "UPDATE runs SET updated_at = ?1 WHERE id = ?2",
+                params![now, run_id],
+            )?;
+            Ok(AssertionRecord {
+                id,
+                run_id: run_id.to_string(),
+                criterion_id: criterion_id.to_string(),
                 name,
-                expected_json,
-                actual_json,
-                status.as_str(),
-                evaluator.as_str(),
-                source,
-                details_json,
-                step_id,
-                now
-            ],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        self.conn.execute(
-            "UPDATE runs SET updated_at = ?1 WHERE id = ?2",
-            params![now, run_id],
-        )?;
-
-        Ok(AssertionRecord {
-            id,
-            run_id: run_id.to_string(),
-            criterion_id: criterion_id.to_string(),
-            name,
-            expected,
-            actual: actual.clone(),
-            status,
-            evaluator,
-            source: source.map(str::to_string),
-            details: details.cloned(),
-            step_id: step_id.map(str::to_string),
-            created_at: now,
+                expected,
+                actual: actual.clone(),
+                status,
+                evaluator,
+                source: source.map(str::to_string),
+                details: details.cloned(),
+                step_id: step_id.map(str::to_string),
+                created_at: now,
+            })
         })
     }
 
@@ -843,25 +875,26 @@ impl SealStore {
         payload: &Value,
         correlation: &Value,
     ) -> StoreResult<EventRecord> {
-        self.ensure_open(run_id)?;
-        let now = utc_now();
         let payload_json = serde_json::to_string(payload)?;
         let corr_json = serde_json::to_string(correlation)?;
-        self.conn.execute(
-            "INSERT INTO events (run_id, step_id, event_type, source, payload_json, correlation_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![run_id, step_id, event_type, source, payload_json, corr_json, now],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        Ok(EventRecord {
-            id,
-            run_id: run_id.to_string(),
-            step_id: step_id.map(str::to_string),
-            event_type: event_type.to_string(),
-            source: source.to_string(),
-            payload: payload.clone(),
-            correlation: correlation.clone(),
-            created_at: now,
+        self.with_open_run(run_id, |_| {
+            let now = utc_now();
+            self.conn.execute(
+                "INSERT INTO events (run_id, step_id, event_type, source, payload_json, correlation_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![run_id, step_id, event_type, source, payload_json, corr_json, now],
+            )?;
+            let id = self.conn.last_insert_rowid();
+            Ok(EventRecord {
+                id,
+                run_id: run_id.to_string(),
+                step_id: step_id.map(str::to_string),
+                event_type: event_type.to_string(),
+                source: source.to_string(),
+                payload: payload.clone(),
+                correlation: correlation.clone(),
+                created_at: now,
+            })
         })
     }
 
@@ -877,22 +910,24 @@ impl SealStore {
         correlation: &Value,
     ) -> StoreResult<ArtifactRecord> {
         self.ensure_open(run_id)?;
-        let data = fs::read(path)?;
         let final_name = name
             .map(str::to_string)
             .or_else(|| path.file_name().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "artifact.bin".to_string());
         let mt = media_type.unwrap_or_else(|| guess_media_type(&final_name));
-        let stored = self.put_blob(&data, mt)?;
-
+        let stored = write_blob_from_path(&self.blobs_dir(), path, mt)?;
+        let corr_json = serde_json::to_string(correlation)?;
         let id = new_id("art");
         let now = utc_now();
-        let corr_json = serde_json::to_string(correlation)?;
-        self.conn.execute(
-            "INSERT INTO artifacts (id, run_id, step_id, name, kind, blob_sha256, correlation_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, run_id, step_id, final_name, kind, stored.sha256, corr_json, now],
-        )?;
+        self.with_open_run(run_id, |_| {
+            self.register_blob(&stored)?;
+            self.conn.execute(
+                "INSERT INTO artifacts (id, run_id, step_id, name, kind, blob_sha256, correlation_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, run_id, step_id, final_name, kind, stored.sha256, corr_json, now],
+            )?;
+            Ok(())
+        })?;
         Ok(ArtifactRecord {
             id,
             run_id: run_id.to_string(),
@@ -916,47 +951,74 @@ impl SealStore {
         label: &str,
         url: &str,
     ) -> StoreResult<LinkRecord> {
-        self.ensure_open(run_id)?;
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT id, run_id, kind, label, url, created_at
-                 FROM links
-                 WHERE run_id = ?1 AND kind = ?2 AND label = ?3 AND url = ?4
-                 ORDER BY id ASC LIMIT 1",
-                params![run_id, kind, label, url],
-                |r| {
-                    Ok(LinkRecord {
-                        id: r.get(0)?,
-                        run_id: r.get(1)?,
-                        kind: r.get(2)?,
-                        label: r.get(3)?,
-                        url: r.get(4)?,
-                        created_at: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?
-        {
-            tx.commit()?;
-            return Ok(existing);
-        }
-
-        let now = utc_now();
-        tx.execute(
-            "INSERT INTO links (run_id, kind, label, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![run_id, kind, label, url, now],
-        )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(LinkRecord {
-            id,
-            run_id: run_id.to_string(),
-            kind: kind.to_string(),
-            label: label.to_string(),
-            url: url.to_string(),
-            created_at: now,
+        self.with_open_run(run_id, |_| {
+            if let Some(existing) = self
+                .conn
+                .query_row(
+                    "SELECT id, run_id, kind, label, url, created_at
+                     FROM links
+                     WHERE run_id = ?1 AND kind = ?2 AND label = ?3 AND url = ?4
+                     ORDER BY id ASC LIMIT 1",
+                    params![run_id, kind, label, url],
+                    |r| {
+                        Ok(LinkRecord {
+                            id: r.get(0)?,
+                            run_id: r.get(1)?,
+                            kind: r.get(2)?,
+                            label: r.get(3)?,
+                            url: r.get(4)?,
+                            created_at: r.get(5)?,
+                        })
+                    },
+                )
+                .optional()?
+            {
+                return Ok(existing);
+            }
+            let now = utc_now();
+            self.conn.execute(
+                "INSERT INTO links (run_id, kind, label, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![run_id, kind, label, url, now],
+            )?;
+            Ok(LinkRecord {
+                id: self.conn.last_insert_rowid(),
+                run_id: run_id.to_string(),
+                kind: kind.to_string(),
+                label: label.to_string(),
+                url: url.to_string(),
+                created_at: now,
+            })
         })
+    }
+
+    fn seal_locked(
+        &self,
+        run_id: &str,
+        status: RunStatus,
+        summary: Option<&str>,
+    ) -> StoreResult<()> {
+        if status == RunStatus::Running {
+            return Err(StoreError::Invalid(
+                "finish status cannot be 'running'".into(),
+            ));
+        }
+        let now = utc_now();
+        self.conn.execute(
+            "UPDATE steps SET status = 'aborted' WHERE run_id = ?1 AND status = 'running'",
+            params![run_id],
+        )?;
+        self.conn.execute(
+            "UPDATE runs SET status = ?1, summary = COALESCE(?2, summary), updated_at = ?3, finished_at = ?3
+             WHERE id = ?4",
+            params![status.as_str(), summary, now, run_id],
+        )?;
+        let bundle = self.load_bundle(run_id)?;
+        let digest = compute_seal_digest(&bundle);
+        self.conn.execute(
+            "UPDATE runs SET seal_digest = ?1 WHERE id = ?2",
+            params![digest, run_id],
+        )?;
+        Ok(())
     }
 
     pub fn finish_run(
@@ -965,42 +1027,30 @@ impl SealStore {
         status: RunStatus,
         summary: Option<&str>,
     ) -> StoreResult<RunRecord> {
-        if status == RunStatus::Running {
-            return Err(StoreError::Invalid(
-                "finish status cannot be 'running'".into(),
-            ));
-        }
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT status FROM runs WHERE id = ?1",
-                params![run_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        match current.as_deref() {
-            None => return Err(StoreError::RunNotFound(run_id.to_string())),
-            Some("running") => {}
-            Some(other) => return Err(StoreError::Sealed(run_id.to_string(), other.to_string())),
-        }
-        let now = utc_now();
-        tx.execute(
-            "UPDATE steps SET status = 'aborted' WHERE run_id = ?1 AND status = 'running'",
-            params![run_id],
-        )?;
-        tx.execute(
-            "UPDATE runs SET status = ?1, summary = COALESCE(?2, summary), updated_at = ?3, finished_at = ?3
-             WHERE id = ?4",
-            params![status.as_str(), summary, now, run_id],
-        )?;
-        let bundle = self.load_bundle(run_id)?;
-        let digest = compute_seal_digest(&bundle);
-        tx.execute(
-            "UPDATE runs SET seal_digest = ?1 WHERE id = ?2",
-            params![digest, run_id],
-        )?;
-        tx.commit()?;
+        self.with_open_run(run_id, |_| self.seal_locked(run_id, status, summary))?;
         self.load_run(run_id)
+    }
+
+    pub fn finish_with_gate(
+        &self,
+        run_id: &str,
+        requested: Option<RunStatus>,
+        auto: bool,
+        summary: Option<&str>,
+    ) -> StoreResult<(GateDecision, Option<RunRecord>)> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.ensure_open(run_id)?;
+        let bundle = self.load_bundle(run_id)?;
+        let decision = evaluate_finish_gate(&bundle, requested, auto);
+        if !decision.allowed {
+            drop(tx);
+            return Ok((decision, None));
+        }
+        let effective_summary = summary.or(decision.reason.as_deref());
+        self.seal_locked(run_id, decision.resolved_status, effective_summary)?;
+        tx.commit()?;
+        let run = self.load_run(run_id)?;
+        Ok((decision, Some(run)))
     }
 
     fn referenced_blob_shas(&self, run_id: &str) -> StoreResult<Vec<String>> {
@@ -1023,6 +1073,7 @@ impl SealStore {
         let computed = compute_seal_digest(&bundle);
         let stored = bundle.run.seal_digest.clone();
         let digest_matches = stored.as_deref() == Some(computed.as_str());
+        let spec_matches = spec_sha256(&bundle.spec)? == bundle.run.spec_sha256;
         let mut blob_issues = Vec::new();
         let shas = self.referenced_blob_shas(run_id)?;
         for sha in &shas {
@@ -1044,8 +1095,9 @@ impl SealStore {
             stored_digest: stored,
             computed_digest: computed,
             digest_matches,
+            spec_matches,
             blobs_checked: shas.len(),
-            ok: sealed && digest_matches && blob_issues.is_empty(),
+            ok: sealed && digest_matches && spec_matches && blob_issues.is_empty(),
             blob_issues,
         })
     }
@@ -1745,11 +1797,83 @@ mod tests {
         assert!(!tampered.ok);
         assert!(!tampered.digest_matches);
 
+        let fresh = quick_run(&store, "spec tamper");
+        store
+            .record_assertion(
+                &fresh.id,
+                "main",
+                &json!("ok"),
+                AssertionStatus::Passed,
+                Evaluator::Agent,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .finish_run(&fresh.id, RunStatus::Passed, None)
+            .unwrap();
+        assert!(store.verify_run(&fresh.id).unwrap().ok);
+        store
+            .conn
+            .execute(
+                "UPDATE specs SET body_json = replace(body_json, '\"allowed_red_flags\":[]', '\"allowed_red_flags\":[\"http_5xx\"]')
+                 WHERE sha256 = (SELECT spec_sha256 FROM runs WHERE id = ?1)",
+                params![fresh.id],
+            )
+            .unwrap();
+        let spec_tamper = store.verify_run(&fresh.id).unwrap();
+        assert!(!spec_tamper.ok);
+        assert!(!spec_tamper.spec_matches);
+
         let sha = hex::encode(Sha256::digest(b"hello"));
         let blob_file = blob_store::blob_path(&store.blobs_dir(), &sha, "none");
         fs::write(&blob_file, b"HELLO").unwrap();
         let tampered_blob = store.verify_run(&run.id).unwrap();
         assert_eq!(tampered_blob.blob_issues.len(), 1);
+    }
+
+    #[test]
+    fn gated_finish_refuses_inside_the_lock_and_keeps_run_open() {
+        let tmp = tempdir().unwrap();
+        let store = SealStore::open(tmp.path()).unwrap();
+        let run = quick_run(&store, "gated finish");
+        let (refused, sealed) = store
+            .finish_with_gate(&run.id, Some(RunStatus::Passed), false, None)
+            .unwrap();
+        assert!(sealed.is_none());
+        assert_eq!(refused.resolved_status, RunStatus::Incomplete);
+        assert_eq!(store.load_run(&run.id).unwrap().status, RunStatus::Running);
+
+        store
+            .record_assertion(
+                &run.id,
+                "main",
+                &json!("ok"),
+                AssertionStatus::Passed,
+                Evaluator::Agent,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .add_red_flag(
+                &run.id,
+                None,
+                "http_5xx",
+                RedFlagSeverity::Blocker,
+                "502",
+                &json!({}),
+                "probe",
+            )
+            .unwrap();
+        let (auto, sealed) = store.finish_with_gate(&run.id, None, true, None).unwrap();
+        assert_eq!(auto.resolved_status, RunStatus::NeedsReview);
+        let sealed = sealed.unwrap();
+        assert_eq!(sealed.status, RunStatus::NeedsReview);
+        assert!(sealed.summary.unwrap().contains("http_5xx"));
+        assert!(store.verify_run(&run.id).unwrap().ok);
     }
 
     #[test]

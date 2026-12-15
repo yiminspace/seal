@@ -2,7 +2,6 @@ mod self_update;
 mod updater;
 
 use clap::{Args, Parser, Subcommand};
-use seal_core::gate::evaluate_finish_gate;
 use seal_core::model::*;
 use seal_core::spec::{build_quick_spec, placeholder_paths, spec_template, validate_spec_value};
 use seal_core::verdict::{format_bytes, render_external_report, render_verdict_markdown};
@@ -864,7 +863,14 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 .unwrap_or_else(|| json!({}));
             let corr = parse_json_object(args.correlation.as_deref())?;
             let ev = store
-                .append_event(&run_id, None, &ev_type, &args.source, &payload, &corr)
+                .append_event(
+                    &run_id,
+                    step_identity(&store, &run_id).as_deref(),
+                    &ev_type,
+                    &args.source,
+                    &payload,
+                    &corr,
+                )
                 .map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -879,7 +885,7 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             let art = store
                 .add_artifact_from_file(
                     &run_id,
-                    None,
+                    step_identity(&store, &run_id).as_deref(),
                     &args.file,
                     args.name.as_deref(),
                     &args.kind,
@@ -942,10 +948,11 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
             } else {
                 check_baseline_drift(&store, &run)?;
             }
-            let bundle = store.load_bundle(&run_id).map_err(|e| e.to_string())?;
-            let decision = evaluate_finish_gate(&bundle, requested, args.auto);
+            let (decision, sealed) = store
+                .finish_with_gate(&run_id, requested, args.auto, args.summary.as_deref())
+                .map_err(|e| e.to_string())?;
 
-            if !decision.allowed {
+            if sealed.is_none() {
                 if args.json {
                     println!(
                         "{}",
@@ -957,10 +964,6 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                 return Ok(2);
             }
 
-            let summary = args.summary.as_deref().or(decision.reason.as_deref());
-            store
-                .finish_run(&run_id, decision.resolved_status, summary)
-                .map_err(|e| e.to_string())?;
             let final_bundle = store.load_bundle(&run_id).map_err(|e| e.to_string())?;
             if args.json {
                 println!(
@@ -1009,6 +1012,9 @@ fn run_cli(cli: Cli) -> Result<i32, String> {
                         report.stored_digest.as_deref().unwrap_or("-"),
                         report.computed_digest
                     );
+                }
+                if !report.spec_matches {
+                    println!("  spec body no longer matches spec_sha256");
                 }
                 for issue in &report.blob_issues {
                     println!("  {issue}");

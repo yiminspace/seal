@@ -59,7 +59,7 @@ seal prune --older-than 14d [--dry-run]
 | Otherwise | `passed` (exit 0) |
 
 - `finish --status passed` is refused (exit 2, run stays open) whenever `--auto` would not resolve to `passed`.
-- Quick tier with a single implicit `main` criterion is satisfied by any passed assertion; with several `--expect` values every criterion must pass.
+- Quick tier with a single `main` criterion (zero or one `--expect`) is satisfied by any passed assertion; with several `--expect` values (`c1..cN`) every criterion must pass.
 - A finished run is **sealed**: further `exec`, `flag`, `assert`, `artifact`, `link`, `env` or `finish` calls fail (exit 4). Start a new run instead.
 - `--repo` freezes `HEAD`, the tracked diff and untracked files at start; `finish` re-captures them and records `baseline_drift` (blocker) or `baseline_untracked_changed` (warning). Use `--skip-baseline-check` only deliberately.
 - Exit codes: `0` passed · `1` failed · `2` needs_review / gate refused · `3` incomplete / aborted · `4` usage or storage error. `seal exec` returns `0` when the step matched `--expect-exit`, the child's code otherwise, and `128+N` when interrupted.

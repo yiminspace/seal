@@ -57,7 +57,7 @@ seal prune --older-than 14d [--dry-run]
 | 其他 | `passed`（退出码 0） |
 
 - 只要 `--auto` 判不出 `passed`，`finish --status passed` 就会被拒（退出码 2，验证保持未结束）。
-- 快速档只有隐式 `main` 判据时，任意一条通过的断言即可满足；传了多个 `--expect` 时每条都要通过。
+- 快速档只有一个 `main` 判据（不传或只传一个 `--expect`）时，任意一条通过的断言即可满足；传多个 `--expect`（生成 `c1..cN`）时每条都要通过。
 - 结束后的验证即被**封存**：再执行 `exec`、`flag`、`assert`、`artifact`、`link`、`env`、`finish` 都会失败（退出码 4），请新开一次验证。
 - `--repo` 会在开始时冻结 `HEAD`、已跟踪改动与未跟踪文件；`finish` 时重新采集，变化则记 `baseline_drift`（阻断）或 `baseline_untracked_changed`（警告）。只有明确需要时才用 `--skip-baseline-check`。
 - 退出码：`0` 通过 · `1` 失败 · `2` 待复核或门禁拒绝 · `3` 未完成或中止 · `4` 用法或存储错误。`seal exec` 在退出码符合 `--expect-exit` 时返回 `0`，否则返回子进程退出码，被中断时返回 `128+N`。

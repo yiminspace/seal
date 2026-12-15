@@ -290,7 +290,7 @@ pub fn sanitize_external_text(input: &str, extra_redactions: &[String]) -> Strin
                 "authorization: [REDACTED]",
             ),
             (
-                Regex::new(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._\-]{12,}").unwrap(),
+                Regex::new(r"(?i)\b(?:Bearer|token)\s+[A-Za-z0-9._~+/=\-]{12,}").unwrap(),
                 "[REDACTED_TOKEN]",
             ),
             (

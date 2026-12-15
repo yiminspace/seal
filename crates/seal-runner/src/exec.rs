@@ -7,14 +7,17 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const TERM_GRACE: Duration = Duration::from_secs(3);
 const OUTPUT_DRAIN_GRACE: Duration = Duration::from_secs(2);
+const CHANNEL_CAPACITY: usize = 1024;
+const MAX_LINES_PER_TICK: usize = 256;
 
 static INTERRUPTED: AtomicI32 = AtomicI32::new(0);
+static SIGNAL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone)]
 pub struct ExecOptions {
@@ -53,6 +56,7 @@ pub struct ExecOutcome {
     pub duration_ms: i64,
     pub directives_applied: usize,
     pub directives_rejected: usize,
+    pub directives_failed: usize,
     pub interrupted_by: Option<i32>,
     pub output_detached: bool,
 }
@@ -203,25 +207,46 @@ extern "C" fn record_signal(sig: i32) {
 }
 
 struct SignalGuard {
+    _lock: MutexGuard<'static, ()>,
     #[cfg(unix)]
-    previous: Vec<(i32, libc::sighandler_t)>,
+    previous: Vec<(i32, libc::sigaction)>,
 }
 
 impl SignalGuard {
     fn install() -> Self {
+        let lock = SIGNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         INTERRUPTED.store(0, Ordering::SeqCst);
         #[cfg(unix)]
         {
-            let handler = record_signal as extern "C" fn(i32) as libc::sighandler_t;
-            let previous = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
-                .into_iter()
-                .map(|sig| (sig, unsafe { libc::signal(sig, handler) }))
-                .collect();
-            Self { previous }
+            let mut previous = Vec::new();
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                unsafe {
+                    let mut current: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, std::ptr::null(), &mut current) != 0 {
+                        continue;
+                    }
+                    if current.sa_sigaction == libc::SIG_IGN {
+                        continue;
+                    }
+                    let mut handler: libc::sigaction = std::mem::zeroed();
+                    handler.sa_sigaction =
+                        record_signal as extern "C" fn(i32) as libc::sighandler_t;
+                    libc::sigemptyset(&mut handler.sa_mask);
+                    handler.sa_flags = 0;
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, &handler, &mut old) == 0 {
+                        previous.push((sig, old));
+                    }
+                }
+            }
+            Self {
+                _lock: lock,
+                previous,
+            }
         }
         #[cfg(not(unix))]
         {
-            Self {}
+            Self { _lock: lock }
         }
     }
 }
@@ -229,9 +254,9 @@ impl SignalGuard {
 impl Drop for SignalGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
-        for (sig, handler) in &self.previous {
+        for (sig, old) in &self.previous {
             unsafe {
-                libc::signal(*sig, *handler);
+                libc::sigaction(*sig, old, std::ptr::null_mut());
             }
         }
     }
@@ -282,7 +307,7 @@ fn terminate(child: &mut Child, own_group: bool) -> Option<std::process::ExitSta
 
 fn spawn_reader<R: std::io::Read + Send + 'static>(
     pipe: R,
-    tx: mpsc::Sender<StreamMsg>,
+    tx: mpsc::SyncSender<StreamMsg>,
     is_stdout: bool,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -424,7 +449,7 @@ pub fn run_exec(
     let mut stdout_file = BufWriter::new(File::create(&stdout_path)?);
     let mut stderr_file = BufWriter::new(File::create(&stderr_path)?);
 
-    let (tx, rx) = mpsc::channel::<StreamMsg>();
+    let (tx, rx) = mpsc::sync_channel::<StreamMsg>(CHANNEL_CAPACITY);
     let out_handle = spawn_reader(child.stdout.take().expect("piped stdout"), tx.clone(), true);
     let err_handle = spawn_reader(child.stderr.take().expect("piped stderr"), tx, false);
 
@@ -436,6 +461,7 @@ pub fn run_exec(
     };
     let mut directives_applied = 0usize;
     let mut directives_rejected = 0usize;
+    let mut directives_failed = 0usize;
     let mut untrusted_flagged = false;
     let mut timed_out = false;
     let mut interrupted_by: Option<i32> = None;
@@ -476,11 +502,22 @@ pub fn run_exec(
                         );
                     }
                 }
-                Ok(dir) => {
-                    if apply_directive(&ctx, dir).is_ok() {
-                        directives_applied += 1;
+                Ok(dir) => match apply_directive(&ctx, dir) {
+                    Ok(()) => directives_applied += 1,
+                    Err(StoreError::Sealed(..)) => directives_failed += 1,
+                    Err(err) => {
+                        directives_failed += 1;
+                        eprintln!("[seal][protocol] directive failed: {err}");
+                        let _ = store.append_event(
+                            run_id,
+                            Some(&step.id),
+                            "protocol.error",
+                            "seal",
+                            &json!({"line": text.trim(), "error": err.to_string()}),
+                            &Value::Object(Default::default()),
+                        );
                     }
-                }
+                },
                 Err(e) => {
                     let _ = store.append_event(
                         run_id,
@@ -518,8 +555,11 @@ pub fn run_exec(
     };
 
     loop {
-        while let Ok(msg) = rx.try_recv() {
-            handle_msg(msg, &mut readers_done);
+        for _ in 0..MAX_LINES_PER_TICK {
+            match rx.try_recv() {
+                Ok(msg) => handle_msg(msg, &mut readers_done),
+                Err(_) => break,
+            }
         }
 
         match child.try_wait() {
@@ -570,6 +610,7 @@ pub fn run_exec(
     }
     let output_detached = readers_done < 2;
     if output_detached {
+        drop(rx);
         drop(out_handle);
         drop(err_handle);
     } else {
@@ -675,6 +716,7 @@ pub fn run_exec(
         duration_ms,
         directives_applied,
         directives_rejected,
+        directives_failed,
         interrupted_by,
         output_detached,
     })
