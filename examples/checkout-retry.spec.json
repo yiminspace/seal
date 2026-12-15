@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "id": "checkout-retry-idempotency",
+  "name": "Checkout POST retry returns identical order_id without duplicate charge",
+  "service": "orders-api",
+  "description": "Verify that retrying POST /api/orders with the same idempotency key returns the same order_id and writes exactly one ledger entry.",
+  "setup": [
+    "Local orders-api and PostgreSQL are running on the target commit"
+  ],
+  "cleanup": [
+    "Retain local environment for follow-up debugging"
+  ],
+  "allowed_red_flags": [],
+  "criteria": [
+    {
+      "id": "idempotent-order-id",
+      "name": "Retry returns identical order_id",
+      "trigger": {
+        "action": "POST /api/orders twice with Idempotency-Key: idem-42"
+      },
+      "expected": {
+        "same_order_id": true,
+        "http_status": 200
+      },
+      "forbidden_side_effects": [
+        "Second charge row created in payments table"
+      ],
+      "probes": [
+        "HTTP response JSON",
+        "Database row count"
+      ]
+    }
+  ]
+}
