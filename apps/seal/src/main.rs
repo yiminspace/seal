@@ -294,7 +294,7 @@ struct ReportArgs {
     run_id: Option<String>,
     #[arg(
         long,
-        help = "Sanitize secrets, local paths, localhost URLs, and redaction terms"
+        help = "Sanitize secrets, local paths, localhost and non-HTTP(S) URLs, and redaction terms"
     )]
     external: bool,
     #[arg(
